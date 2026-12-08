@@ -9,13 +9,16 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py run_bot.py plugin_system.py playerok_plugin_system.py telethon_plugin.py cardinal.py \
+COPY bot.py miniapp_server.py run_bot.py plugin_system.py playerok_plugin_system.py telethon_plugin.py cardinal.py \
     PLUGIN_DEVELOPMENT.md PLAYEROK_PLUGIN_DEVELOPMENT.md ./
 COPY FunPayAPI ./FunPayAPI
 COPY playerokapi ./playerokapi
 COPY ready_plugins ./ready_plugins
 COPY telebot ./telebot
 COPY tg_bot ./tg_bot
+COPY miniapp ./miniapp
+
+EXPOSE 3000
 
 RUN useradd --create-home --uid 10001 botuser && chown -R botuser:botuser /app
 USER botuser

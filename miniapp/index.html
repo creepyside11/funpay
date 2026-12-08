@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru" data-mode="telegram">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c1018">
+  <meta name="color-scheme" content="dark">
+  <title>FunPay · Кабинет продавца</title>
+  <link rel="stylesheet" href="/miniapp/app.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="/miniapp/app.js"></script>
+</head>
+<body>
+  <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-logo" viewBox="0 0 24 24"><path d="M4 4.5h15.5v4H9v2.6h8v4H9v4.4H4z" fill="currentColor" stroke="none"/><path d="m18.5 13.5 3 3-3 3-3-3z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-bag" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="14" rx="2.5"/><path d="M8.5 8V6.5a3.5 3.5 0 0 1 7 0V8"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8.5 4.8v8.4L12 21l-8.5-4.8V7.8L12 3Z M3.5 7.8 12 13l8.5-5.2M12 13v8M7.8 5.4l8.5 5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M20 8V6a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h12a2 2 0 0 0 2-2v-2M3 8h15"/><path d="M16 9h5v7h-5a3.5 3.5 0 0 1 0-7Z"/><path d="M16 12.5h.01"/></symbol>
+    <symbol id="i-trend" viewBox="0 0 24 24"><path d="m4 17 6-6 4 4 6-7m0 0h-5m5 0v5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 18 18 6M8 6h10v10"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a8.3 8.3 0 0 0-14-2L3.5 9m0 0V4m0 5H9M4 16a8.3 8.3 0 0 0 14 2l2.5-3m0 0v5m0-5H15"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15.3 15.3 4.2 4.2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 2"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13.5 2.8 5 13h6l-.5 8.2L19 11h-6z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 6-2 6-2 8h16c0-2-2-2-2-8m-8 11a2 2 0 0 0 4 0"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="FunPay, обзор">
+        <span class="brand-icon"><svg class="icon"><use href="#i-logo"/></svg></span>
+        <span><strong>FunPay<span>.</span></strong><small>Кабинет продавца</small></span>
+      </a>
+      <nav class="navigation" aria-label="Разделы">
+        <a href="#overview" data-nav="overview" aria-current="page"><svg class="icon"><use href="#i-grid"/></svg><span>Обзор</span></a>
+        <a href="#orders" data-nav="orders"><svg class="icon"><use href="#i-bag"/></svg><span>Заказы</span></a>
+        <a href="#lots" data-nav="lots"><svg class="icon"><use href="#i-box"/></svg><span>Лоты</span></a>
+        <a href="#bot" data-nav="bot"><svg class="icon"><use href="#i-sliders"/></svg><span>Бот</span></a>
+      </nav>
+      <div class="sidebar-bottom">
+        <a class="external-link" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Открыть FunPay <svg class="icon"><use href="#i-up"/></svg></a>
+        <div class="connection"><span class="dot"></span><span id="side-status">Загрузка</span></div>
+      </div>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <header class="topbar">
+        <a class="brand mobile-brand" href="#overview" aria-label="FunPay, обзор">
+          <span class="brand-icon"><svg class="icon"><use href="#i-logo"/></svg></span>
+          <span><strong>FunPay<span>.</span></strong><small>Кабинет продавца</small></span>
+        </a>
+        <div class="breadcrumb"><span>Кабинет продавца</span><span>/</span><strong id="crumb">Обзор</strong></div>
+        <div class="top-actions">
+          <span class="demo-label" id="demo-label" hidden>Демо</span>
+          <button type="button" class="icon-button" id="refresh" aria-label="Обновить данные" title="Обновить данные"><svg class="icon"><use href="#i-refresh"/></svg></button>
+          <a class="avatar" id="avatar" href="#bot" aria-label="Аккаунт продавца">F</a>
+        </div>
+      </header>
+
+      <p class="notice" id="notice" role="status" hidden></p>
+
+      <section id="overview" class="screen" aria-labelledby="overview-title">
+        <div class="hero">
+          <div class="hero-content">
+            <p class="hero-account"><span class="dot"></span><span id="hero-account">FunPay</span></p>
+            <h1 id="overview-title">Ваши продажи</h1>
+            <p class="hero-copy" id="hero-copy">Заказы, лоты и баланс в одном кабинете.</p>
+            <a class="button button-primary" href="#orders">К заказам <svg class="icon"><use href="#i-arrow"/></svg></a>
+          </div>
+        </div>
+
+        <div class="metrics" aria-label="Основные показатели">
+          <article class="metric">
+            <div class="metric-head"><span class="tile-icon amber"><svg class="icon"><use href="#i-wallet"/></svg></span><h2>Баланс FunPay</h2></div>
+            <strong id="metric-balance" class="metric-value">—</strong>
+          </article>
+          <article class="metric">
+            <div class="metric-head"><span class="tile-icon violet"><svg class="icon"><use href="#i-bag"/></svg></span><h2>Активные заказы</h2></div>
+            <strong id="metric-orders" class="metric-value">—</strong>
+          </article>
+          <article class="metric">
+            <div class="metric-head"><span class="tile-icon blue"><svg class="icon"><use href="#i-box"/></svg></span><h2>Лоты в профиле</h2></div>
+            <strong id="metric-lots" class="metric-value">—</strong>
+          </article>
+        </div>
+
+        <div class="overview-grid">
+          <article class="panel activity">
+            <div class="panel-head"><div><h2>Активность</h2><p id="activity-caption">Заказы за 7 дней</p></div><span class="tile-icon amber"><svg class="icon"><use href="#i-trend"/></svg></span></div>
+            <div class="activity-summary"><strong id="activity-count">—</strong><span>заказов</span></div>
+            <div class="chart" id="chart" aria-label="Заказы по дням"></div>
+          </article>
+          <article class="panel recent">
+            <div class="panel-head"><div><h2>Последние заказы</h2></div><a href="#orders" class="text-link">Все <svg class="icon"><use href="#i-arrow"/></svg></a></div>
+            <div id="recent-orders" class="list"></div>
+          </article>
+        </div>
+
+        <a href="#bot" class="bot-banner">
+          <div><span class="tile-icon blue"><svg class="icon"><use href="#i-zap"/></svg></span><h2>Автоматизация</h2><p>Автовыдача, автоответы и уведомления</p></div><span class="banner-arrow"><svg class="icon"><use href="#i-arrow"/></svg></span>
+        </a>
+      </section>
+
+      <section id="orders" class="screen" aria-labelledby="orders-title" hidden>
+        <div class="page-head"><div><h1 id="orders-title">Заказы</h1><p id="order-subtitle">Последние продажи на FunPay</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bag"/></svg></span></div>
+        <article class="panel collection">
+          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="order-search" type="search" placeholder="Поиск по заказам" aria-label="Поиск по заказам" maxlength="160" autocomplete="off"></label>
+          <div class="filters" id="order-filters" aria-label="Фильтр заказов">
+            <button type="button" data-filter="all" aria-pressed="true">Все</button>
+            <button type="button" data-filter="paid" aria-pressed="false">Оплачены</button>
+            <button type="button" data-filter="closed" aria-pressed="false">Закрыты</button>
+            <button type="button" data-filter="refund" aria-pressed="false">Возвраты</button>
+          </div>
+          <div class="list" id="orders-list"></div>
+        </article>
+      </section>
+
+      <section id="lots" class="screen" aria-labelledby="lots-title" hidden>
+        <div class="page-head"><div><h1 id="lots-title">Лоты</h1><p>Объявления в вашем профиле FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-box"/></svg></span></div>
+        <div class="lot-toolbar">
+          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="lot-search" type="search" placeholder="Поиск по лотам" aria-label="Поиск по лотам" maxlength="160" autocomplete="off"></label>
+          <div class="filters" id="lot-filters" aria-label="Фильтр лотов">
+            <button type="button" data-filter="all" aria-pressed="true">Все</button>
+            <button type="button" data-filter="auto" aria-pressed="false">С автовыдачей</button>
+          </div>
+        </div>
+        <div class="lots-grid" id="lots-list"></div>
+      </section>
+
+      <section id="bot" class="screen" aria-labelledby="bot-title" hidden>
+        <div class="page-head"><div><h1 id="bot-title">Бот</h1><p>Подключение и состояние автоматизаций</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span></div>
+        <div class="bot-grid">
+          <article class="panel bot-profile">
+            <span class="tile-icon amber"><svg class="icon"><use href="#i-wallet"/></svg></span>
+            <h2 id="profile-name">FunPay</h2><p id="profile-status">Загрузка подключения</p>
+            <a id="profile-link" class="button button-secondary" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Профиль FunPay <svg class="icon"><use href="#i-up"/></svg></a>
+            <button type="button" id="return-to-bot" class="button button-secondary" hidden>Вернуться в бот <svg class="icon"><use href="#i-arrow"/></svg></button>
+          </article>
+          <article class="panel settings"><div class="panel-head"><div><h2>Автоматизация</h2><p>Настройки меняются в чате с ботом</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-zap"/></svg></span></div><div class="list" id="settings-list"></div></article>
+          <article class="panel settings"><div class="panel-head"><div><h2>Уведомления</h2><p>События в Telegram</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bell"/></svg></span></div><div class="list" id="notifications-list"></div></article>
+        </div>
+      </section>
+      <p class="sr-only" id="feedback" aria-live="polite"></p>
+    </main>
+  </div>
+
+  <dialog id="detail" class="detail" aria-labelledby="detail-title">
+    <form method="dialog"><button class="icon-button detail-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></form>
+    <div id="detail-content"></div>
+  </dialog>
+</body>
+</html>

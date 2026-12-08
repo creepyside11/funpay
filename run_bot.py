@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any
 
+from aiogram import F, Router
+from aiogram.enums import ChatType
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo
+
 import bot
+from miniapp_server import parse_public_url, start_dashboard
 
 
 PLAYEROK_DISABLED_MESSAGE = "Playerok временно отключён"
@@ -76,6 +83,72 @@ def _send_message_with_private_node(
     return _ORIGINAL_FUNPAY_SEND_MESSAGE(self, chat_id, *args, **kwargs)
 
 
+def _install_dashboard() -> None:
+    configured_url = os.getenv("MINI_APP_URL", "").strip()
+    if not configured_url and os.getenv("BOT_ID"):
+        domain = os.getenv("DOMAIN", "").strip().rstrip("/")
+        if domain:
+            if "://" not in domain:
+                domain = "https://" + domain
+            configured_url = domain + "/miniapp/"
+    if not configured_url:
+        return
+
+    try:
+        url = parse_public_url(configured_url)
+        port = int(os.getenv("PORT", "3000"))
+        if not 1 <= port <= 65535:
+            raise ValueError("PORT is out of range")
+    except ValueError:
+        bot.logger.exception("Некорректная конфигурация Mini App FunPay")
+        return
+
+    build_bot_router = bot.build_router
+
+    def build_router(
+        db: bot.Database, manager: bot.RuntimeManager, secrets: bot.SecretBox
+    ) -> Router:
+        router = Router(name="funpay-miniapp")
+        dashboard = None
+
+        @router.startup()
+        async def open_dashboard() -> None:
+            nonlocal dashboard
+            try:
+                dashboard = await start_dashboard(manager.bot.token, db, manager, port)
+            except (OSError, ValueError):
+                bot.logger.exception("Не удалось запустить Mini App FunPay")
+                return
+
+            try:
+                await manager.bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="Кабинет", web_app=WebAppInfo(url=url))
+                )
+            except Exception:
+                bot.logger.warning("Не удалось добавить кнопку Mini App в Telegram", exc_info=True)
+            bot.logger.info("Mini App FunPay слушает порт %s", port)
+
+        @router.shutdown()
+        async def close_dashboard() -> None:
+            if dashboard is not None:
+                await dashboard.cleanup()
+
+        @router.message(Command("cabinet"), F.chat.type == ChatType.PRIVATE)
+        async def cabinet(message: Message) -> None:
+            if dashboard is None:
+                await message.answer("Кабинет временно недоступен.")
+                return
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Открыть кабинет", web_app=WebAppInfo(url=url)),
+            ]])
+            await message.answer("Кабинет продавца FunPay", reply_markup=keyboard)
+
+        router.include_router(build_bot_router(db, manager, secrets))
+        return router
+
+    bot.build_router = build_router
+
+
 def main() -> None:
     # Provide the asyncpg-style scalar query API expected by some plugins.
     bot.Database.fetchval = _database_fetchval
@@ -89,6 +162,7 @@ def main() -> None:
     # canonical node format as order delivery.
     bot.Account.send_message = _send_message_with_private_node
 
+    _install_dashboard()
     asyncio.run(bot.main())
 
 
