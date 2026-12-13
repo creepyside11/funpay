@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0c1018">
+  <meta name="theme-color" content="#081924">
   <meta name="color-scheme" content="dark">
   <title>FunPay · Кабинет продавца</title>
   <link rel="stylesheet" href="/miniapp/app.css">
@@ -13,6 +13,8 @@
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <symbol id="i-logo" viewBox="0 0 24 24"><path d="M4 4.5h15.5v4H9v2.6h8v4H9v4.4H4z" fill="currentColor" stroke="none"/><path d="m18.5 13.5 3 3-3 3-3-3z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 18a9 9 0 1 1 4 2l-6 1z M8 10h8m-8 4h5"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
     <symbol id="i-bag" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="14" rx="2.5"/><path d="M8.5 8V6.5a3.5 3.5 0 0 1 7 0V8"/></symbol>
     <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8.5 4.8v8.4L12 21l-8.5-4.8V7.8L12 3Z M3.5 7.8 12 13l8.5-5.2M12 13v8M7.8 5.4l8.5 5"/></symbol>
@@ -38,7 +40,9 @@
       <nav class="navigation" aria-label="Разделы">
         <a href="#overview" data-nav="overview" aria-current="page"><svg class="icon"><use href="#i-grid"/></svg><span>Обзор</span></a>
         <a href="#orders" data-nav="orders"><svg class="icon"><use href="#i-bag"/></svg><span>Заказы</span></a>
+        <a href="#chats" data-nav="chats"><svg class="icon"><use href="#i-chat"/></svg><span>Чаты</span></a>
         <a href="#lots" data-nav="lots"><svg class="icon"><use href="#i-box"/></svg><span>Лоты</span></a>
+        <a href="#plugins" data-nav="plugins"><svg class="icon"><use href="#i-plug"/></svg><span>Плагины</span></a>
         <a href="#bot" data-nav="bot"><svg class="icon"><use href="#i-sliders"/></svg><span>Бот</span></a>
       </nav>
       <div class="sidebar-bottom">
@@ -48,6 +52,7 @@
     </aside>
 
     <main class="workspace" id="workspace">
+      <div class="lights" aria-hidden="true"></div>
       <header class="topbar">
         <a class="brand mobile-brand" href="#overview" aria-label="FunPay, обзор">
           <span class="brand-icon"><svg class="icon"><use href="#i-logo"/></svg></span>
@@ -67,7 +72,7 @@
         <div class="hero">
           <div class="hero-content">
             <p class="hero-account"><span class="dot"></span><span id="hero-account">FunPay</span></p>
-            <h1 id="overview-title">Ваши продажи</h1>
+            <h1 id="overview-title">Продажи</h1>
             <p class="hero-copy" id="hero-copy">Заказы, лоты и баланс в одном кабинете.</p>
             <a class="button button-primary" href="#orders">К заказам <svg class="icon"><use href="#i-arrow"/></svg></a>
           </div>
@@ -88,6 +93,11 @@
           </article>
         </div>
 
+        <div class="shortcuts">
+          <a href="#chats"><svg class="icon"><use href="#i-chat"/></svg>Чаты</a>
+          <a href="#plugins"><svg class="icon"><use href="#i-plug"/></svg>Плагины</a>
+          <button data-tool="statistics"><svg class="icon"><use href="#i-trend"/></svg>Статистика</button>
+        </div>
         <div class="overview-grid">
           <article class="panel activity">
             <div class="panel-head"><div><h2>Активность</h2><p id="activity-caption">Заказы за 7 дней</p></div><span class="tile-icon amber"><svg class="icon"><use href="#i-trend"/></svg></span></div>
@@ -107,6 +117,7 @@
 
       <section id="orders" class="screen" aria-labelledby="orders-title" hidden>
         <div class="page-head"><div><h1 id="orders-title">Заказы</h1><p id="order-subtitle">Последние продажи на FunPay</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bag"/></svg></span></div>
+        <div class="actions"><button data-tool="pending_orders">В работе</button><button data-tool="order_lookup">Найти по ID</button><button data-tool="statistics">Статистика</button></div>
         <article class="panel collection">
           <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="order-search" type="search" placeholder="Поиск по заказам" aria-label="Поиск по заказам" maxlength="160" autocomplete="off"></label>
           <div class="filters" id="order-filters" aria-label="Фильтр заказов">
@@ -121,6 +132,7 @@
 
       <section id="lots" class="screen" aria-labelledby="lots-title" hidden>
         <div class="page-head"><div><h1 id="lots-title">Лоты</h1><p>Объявления в вашем профиле FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-box"/></svg></span></div>
+        <div class="actions"><button data-tool="fp_lot_create">＋ Создать лот</button><button data-tool="auto_raise">Поднятие лотов</button><button data-tool="delivery">Автовыдача</button></div>
         <div class="lot-toolbar">
           <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="lot-search" type="search" placeholder="Поиск по лотам" aria-label="Поиск по лотам" maxlength="160" autocomplete="off"></label>
           <div class="filters" id="lot-filters" aria-label="Фильтр лотов">
@@ -131,16 +143,42 @@
         <div class="lots-grid" id="lots-list"></div>
       </section>
 
+      <section id="chats" class="screen" hidden>
+        <div class="page-head"><div><h1>Чаты</h1><p id="chat-count">Диалоги FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-chat"/></svg></span></div>
+        <article class="panel">
+          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="chat-search" type="search" placeholder="Имя или последнее сообщение" aria-label="Поиск чатов"></label>
+          <div class="filters" id="chat-filters"><button data-filter="all" aria-pressed="true">Все</button><button data-filter="unread" aria-pressed="false">Непрочитанные</button></div>
+          <div class="list" id="chat-list"></div>
+        </article>
+      </section>
+      <section id="plugins" class="screen" hidden>
+        <div class="page-head"><div><h1>Плагины</h1><p id="plugin-count">Управление модулями FunPay</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-plug"/></svg></span></div>
+        <div class="filters" id="plugin-filters"><button data-filter="all" aria-pressed="true">Все</button><button data-filter="installed" aria-pressed="false">Мои</button><button data-filter="catalog" aria-pressed="false">Каталог</button></div>
+        <div id="plugin-list"></div>
+      </section>
       <section id="bot" class="screen" aria-labelledby="bot-title" hidden>
-        <div class="page-head"><div><h1 id="bot-title">Бот</h1><p>Подключение и состояние автоматизаций</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span></div>
+        <div class="page-head"><div><h1 id="bot-title">Бот</h1><p>Общие настройки для ваших аккаунтов FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span></div>
         <div class="bot-grid">
           <article class="panel bot-profile">
             <span class="tile-icon amber"><svg class="icon"><use href="#i-wallet"/></svg></span>
             <h2 id="profile-name">FunPay</h2><p id="profile-status">Загрузка подключения</p>
+            <select id="accounts" aria-label="Выбрать аккаунт" hidden></select>
             <a id="profile-link" class="button button-secondary" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Профиль FunPay <svg class="icon"><use href="#i-up"/></svg></a>
             <button type="button" id="return-to-bot" class="button button-secondary" hidden>Вернуться в бот <svg class="icon"><use href="#i-arrow"/></svg></button>
           </article>
-          <article class="panel settings"><div class="panel-head"><div><h2>Автоматизация</h2><p>Настройки меняются в чате с ботом</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-zap"/></svg></span></div><div class="list" id="settings-list"></div></article>
+          <article class="panel"><div class="panel-head"><h2>Инструменты</h2></div>
+            <div class="tools">
+              <button data-tool="autoreply">Текст и расписание автоответов</button>
+              <button data-tool="command_replies">Команды покупателей</button>
+              <button data-tool="review_replies">Шаблоны ответов на отзывы</button>
+              <button data-tool="delivery">Правила выдачи и склад</button>
+              <button data-tool="auto_raise">Поднятие лотов</button>
+              <button data-tool="notification_targets">Чаты для уведомлений</button>
+              <button data-tool="balance">Подробный баланс</button>
+              <button data-tool="fp_lot_ai_settings">ИИ для описаний лотов</button>
+            </div>
+          </article>
+          <article class="panel settings"><div class="panel-head"><div><h2>Автоматизация</h2><p>Изменения сохраняются сразу</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-zap"/></svg></span></div><div class="list" id="settings-list"></div></article>
           <article class="panel settings"><div class="panel-head"><div><h2>Уведомления</h2><p>События в Telegram</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bell"/></svg></span></div><div class="list" id="notifications-list"></div></article>
         </div>
       </section>
@@ -151,6 +189,22 @@
   <dialog id="detail" class="detail" aria-labelledby="detail-title">
     <form method="dialog"><button class="icon-button detail-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></form>
     <div id="detail-content"></div>
+  </dialog>
+  <dialog id="panel" class="detail" aria-labelledby="panel-title">
+    <div class="panel-head"><h2 id="panel-title"></h2><button class="icon-button" id="panel-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>
+    <div id="panel-content"></div>
+    <p id="panel-error" role="alert" hidden></p>
+  </dialog>
+  <dialog id="thread" class="detail" aria-labelledby="thread-name">
+    <div class="panel-head"><h2 id="thread-name"></h2><button class="icon-button" id="thread-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>
+    <div id="timeline"><button id="older" class="button button-secondary" hidden>Загрузить ещё</button><div id="messages"></div></div>
+    <p id="chat-error" role="alert" hidden></p>
+    <form id="compose">
+      <input type="file" id="photo" hidden accept="image/png,image/jpeg">
+      <button class="icon-button" type="button" id="attach" aria-label="Прикрепить фото">＋</button>
+      <textarea rows="1" id="reply" placeholder="Сообщение" aria-label="Ответ" maxlength="4000"></textarea>
+      <button class="icon-button" aria-label="Отправить"><svg class="icon"><use href="#i-arrow"/></svg></button>
+    </form>
   </dialog>
 </body>
 </html>

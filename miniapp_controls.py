@@ -1,0 +1,224 @@
+"""Render existing FunPay and Cardinal menus without sending UI messages to Telegram."""
+from __future__ import annotations
+
+import asyncio
+import html
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from aiogram import Bot
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import CallbackQuery, Message
+
+import bot
+
+# Only these entry points can be requested directly. Follow-up callbacks never
+# leave the server and can only be selected from the most recent response.
+TOOLS = {
+    "autoreply", "delivery", "review_replies", "command_replies", "variables",
+    "notification_targets", "statistics", "balance", "pending_orders",
+    "order_lookup", "auto_raise", "fp_lot_create", "fp_lot_ai_settings",
+}
+PREFIXES = (
+    "autoreply_", "delivery_", "review_", "command_", "notification_target_",
+    "stats:", "order_view:", "order_reply:", "refund_", "fp_new_", "fp_lot_ai_set:",
+    "ready_lots:", "ready_status:", "ready_stats:", "builtin_open:", "toggle:",
+)
+
+
+class ControlError(Exception):
+    pass
+
+
+def plain(value: str) -> str:
+    return html.unescape(re.sub(r"</?(?:b|i|u|s|a|code|pre|blockquote|tg-spoiler)(?: [^>]*)?>", "", value))
+
+
+@dataclass
+class Flow:
+    runtime: Any
+    context: FSMContext
+    plugin: Any = None
+    draft: dict = field(default_factory=dict)
+    buttons: list[str] = field(default_factory=list)
+    token: str = ""
+    prompt: bool = False
+    expires: float = 0
+
+
+class PanelBot(Bot):
+    """In-memory transport for Message.answer(), callback.answer() and Cardinal."""
+    def __init__(self, uid: int, flow: Flow):
+        super().__init__("1:offline")
+        self.uid = uid
+        self.flow = flow
+        self.blocks = []
+        self.alerts = []
+
+    async def __call__(self, method, request_timeout=None):
+        name = method.__api_method__
+        if name == "answerCallbackQuery":
+            if method.text:
+                self.alerts.append(plain(method.text))
+            return True
+        if name == "deleteMessage":
+            return True
+        if name not in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
+            raise ControlError("Откройте это действие в Telegram.")
+        if int(method.chat_id) != self.uid:
+            raise ControlError("Чат недоступен.")
+        rows = []
+        markup = method.reply_markup
+        for line in (markup.inline_keyboard if markup else []):
+            row = []
+            for button in line:
+                key = button.callback_data
+                if not key:
+                    continue
+                if self.flow.plugin is None and not (
+                    key in TOOLS or key == "raise_now" or key.startswith(PREFIXES)
+                ):
+                    continue
+                row.append({"label": button.text, "id": len(self.flow.buttons)})
+                self.flow.buttons.append(key)
+            if row:
+                rows.append(row)
+        text = plain(getattr(method, "text", "") or "")
+        if name == "editMessageText" and self.blocks:
+            self.blocks.pop()
+        self.blocks.append({"text": text, "rows": rows})
+        return self.message(text)
+
+    def message(self, text: str) -> Message:
+        return Message.model_validate({
+            "message_id": 1, "date": int(time.time()), "text": text,
+            "chat": {"id": self.uid, "type": "private"},
+            "from": {"id": self.uid, "first_name": "Продавец", "is_bot": False},
+        }, context={"bot": self})
+
+    def callback(self, key: str) -> CallbackQuery:
+        message = self.message("")
+        return CallbackQuery(
+            id="panel", from_user=message.from_user, message=message, data=key,
+            chat_instance=str(self.uid)
+        ).as_(self)
+
+
+class Controls:
+    def __init__(self, manager):
+        self.manager = manager
+        self.router = bot.build_miniapp_router(manager.db, manager, manager.secrets)
+        self.flows: dict[int, Flow] = {}
+
+    def catalog(self, uid):
+        active = self.manager.plugins.runtimes.get(uid)
+        installed = active.plugins if active else {}
+        return [
+            {"uuid": p.uuid, "name": p.name, "version": p.version,
+             "description": p.description, "installed": p.uuid in installed,
+             "enabled": bool(p.uuid in installed and p.enabled),
+             "settings": bool(p.uuid in installed and p.settings_page)}
+            for p in [*installed.values(), *(spec for spec in bot.READY_PLUGINS
+                                              if spec.uuid not in installed)]
+        ]
+
+    async def manage(self, uid, runtime, body):
+        uuid = body.get("uuid")
+        if not isinstance(uuid, str):
+            raise ControlError("Плагин не выбран.")
+        manager = self.manager.plugins
+        active = manager.runtimes.get(uid)
+        if not active:
+            raise ControlError("Плагины ещё загружаются. Обновите список.")
+        plugin = active.plugins.get(uuid)
+        action = body.get("action")
+        if action == "install" and not plugin and uuid in bot.READY_PLUGIN_BY_UUID:
+            spec = bot.READY_PLUGIN_BY_UUID[uuid]
+            source = await asyncio.to_thread(bot.ready_plugin_source, spec)
+            await manager.install(uid, spec.filename, source, runtime)
+        elif action == "enable" and plugin and type(body.get("value")) is bool:
+            if plugin.enabled != body["value"]:
+                await manager.toggle(uid, uuid)
+        elif action == "delete" and plugin and body.get("confirm") == uuid:
+            await manager.delete(uid, uuid)
+        else:
+            raise ControlError("Обновите список плагинов.")
+        self.flows.pop(uid, None)
+        return {"plugins": self.catalog(uid)}
+
+    async def menu(self, uid, runtime, body):
+        now = time.monotonic()
+        for owner in list(self.flows):
+            if self.flows[owner].expires < now:
+                del self.flows[owner]
+        tool = body.get("tool")
+        active = self.manager.plugins.runtimes.get(uid)
+        text = None
+        if tool is not None:
+            if not isinstance(tool, str):
+                raise ControlError("Неверный раздел.")
+            flow = Flow(runtime, FSMContext(MemoryStorage(), StorageKey(1, uid, uid)))
+            if tool == "plugin":
+                uuid = body.get("uuid")
+                plugin = active.plugins.get(uuid) if active and isinstance(uuid, str) else None
+                if not plugin or not plugin.enabled or not plugin.settings_page:
+                    raise ControlError("Сначала включите плагин.")
+                key = bot.plugin_settings_callback_data(plugin)
+                if key.startswith("47:"):
+                    flow.plugin = plugin
+            elif tool == "order" and isinstance(body.get("id"), str) and re.fullmatch(
+                r"[a-zA-Z0-9_-]{4,40}", body["id"]
+            ):
+                key = "order_view:" + body["id"]
+            elif tool in TOOLS:
+                key = tool
+            else:
+                raise ControlError("Неизвестный раздел.")
+        else:
+            flow = self.flows.get(uid)
+            if not flow or flow.runtime is not runtime or flow.token != body.get("step"):
+                raise ControlError("Меню устарело. Откройте его заново.")
+            if flow.plugin and (not active or active.plugins.get(flow.plugin.uuid) is not flow.plugin
+                                or not flow.plugin.enabled):
+                raise ControlError("Плагин изменился.")
+            index = body.get("button")
+            if type(index) is int and 0 <= index < len(flow.buttons):
+                key = flow.buttons[index]
+            elif flow.prompt and isinstance(body.get("text"), str) and 0 < len(body["text"].strip()) <= 12000:
+                text = body["text"].strip()
+            else:
+                raise ControlError("Выберите действие из меню или заполните поле.")
+        self.flows.pop(uid, None)
+        flow.buttons.clear()
+        panel = PanelBot(uid, flow)
+        try:
+            event = panel.message(text) if text is not None else panel.callback(key)
+            if flow.plugin:
+                handled = await asyncio.to_thread(
+                    active.adapter.telegram.bot.dispatch_panel,
+                    flow.plugin, panel, event, flow.draft, text is not None
+                )
+                if not handled:
+                    raise ControlError("У плагина нет обработчика этого действия.")
+                flow.prompt = bool(flow.draft.get("_pending_input") or flow.draft.get("_stock_mode")
+                                   or not flow.buttons)
+            else:
+                await self.router.propagate_event(
+                    "message" if text is not None else "callback_query", event,
+                    state=flow.context, raw_state=await flow.context.get_state(), bot=panel
+                )
+                flow.prompt = bool(await flow.context.get_state())
+        finally:
+            await panel.session.close()
+        flow.token = secrets.token_urlsafe(24)
+        flow.expires = time.monotonic() + 900
+        if len(self.flows) >= 128:
+            self.flows.pop(next(iter(self.flows)))
+        self.flows[uid] = flow
+        return {"blocks": panel.blocks, "alerts": panel.alerts if not panel.blocks else [],
+                "step": flow.token, "prompt": flow.prompt}

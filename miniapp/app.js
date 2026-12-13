@@ -5,7 +5,7 @@
   const telegram = window.Telegram?.WebApp;
   const demo = document.documentElement.dataset.mode === "demo"
     || new URLSearchParams(location.search).get("demo") === "1";
-  const pageTitles = { overview: "Обзор", orders: "Заказы", lots: "Лоты", bot: "Бот" };
+  const pageTitles = { overview: "Обзор", orders: "Заказы", lots: "Лоты", chats: "Чаты", plugins: "Плагины", bot: "Бот" };
   const labels = {
     paid: "Оплачен", closed: "Закрыт", refunded: "Возврат",
     partially_refunded: "Частичный возврат", unpaid: "Не оплачен",
@@ -23,9 +23,18 @@
     ["autoreply_enabled", "Автоответчик", "zap"],
     ["auto_raise_enabled", "Автоподнятие лотов", "trend"],
     ["keep_online_enabled", "Поддержание онлайна", "clock"],
+    ["autoreply_new_chats_only", "Отвечать только в новых чатах", "chat"],
+    ["review_reply_enabled", "Ответы на отзывы", "chat"],
+    ["multi_delivery_enabled", "Мультивыдача", "box"],
+    ["delivery_auto_restore", "Возвращать лот при пополнении", "refresh"],
+    ["delivery_auto_disable", "Скрывать пустой лот", "box"],
   ];
   const notifications = [
     ["notify_new_orders", "Новые заказы", "bag"],
+    ["notify_order_status", "Статус заказа", "bag"],
+    ["notify_reviews", "Отзывы", "chat"],
+    ["notify_lots_raise", "Поднятие лотов", "trend"],
+    ["notify_system", "Запуск и ошибки", "zap"],
     ["notify_messages", "Новые сообщения", "bell"],
     ["notify_delivery", "Результат автовыдачи", "box"],
   ];
@@ -37,6 +46,7 @@
   const formatNumber = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 
   let data = { state: "loading", account: null, orders: [], lots: [], settings: {} };
+  let settingsVersion = 0;
   let orderFilter = "all";
   let lotFilter = "all";
   let visiblePage = "";
@@ -122,7 +132,76 @@
       link.append(icon("up"));
       detail.append(link);
     }
+    if (!demo && data.account && (isOrder || item.kind === "common")) {
+      detail.append(button(isOrder ? "Управление заказом" : "Изменить лот", () => {
+        if (!isOrder) return editLot(item);
+        byId("detail").close();
+        openPanel("Заказ #" + item.id,{ tool:"order", id:item.id });
+      }));
+    }
     if (!byId("detail").open) byId("detail").showModal();
+  }
+
+  async function editLot(lot) {
+    byId("detail").close();
+    byId("panel-title").textContent = "Лот #" + lot.id;
+    const content = byId("panel-content");
+    content.replaceChildren(element("p","loading","Загрузка лота…"));
+    errorAt("panel-error");
+    panel.showModal();
+    const version = ++panelVersion;
+    try {
+      const { values, currency } = await api("lot", { lot:lot.id });
+      if (!panel.open || version !== panelVersion) return;
+      const form = element("form","menu-input");
+      const labels = {
+        price:"Цена продавца · " + currency, active:"Лот активен", amount:"Остаток",
+        title_ru:"Название", description_ru:"Описание", title_en:"Название на английском",
+        description_en:"Описание на английском"
+      };
+      for (const [key,label] of Object.entries(labels)) {
+        if (!Object.hasOwn(values,key)) continue;
+        const field = element("label","",label);
+        const input = element(key.startsWith("description") ? "textarea" : "input");
+        input.name = key;
+        if (key === "active") {
+          input.type = "checkbox"; input.checked = values[key];
+        } else {
+          input.value = values[key] ?? "";
+          if (["price","amount"].includes(key)) {
+            input.type = "number"; input.min = key === "amount" ? "0" : "0.000001";
+            input.step = key === "amount" ? "1" : "any";
+            input.required = true;
+          }
+        }
+        field.append(input);
+        form.append(field);
+      }
+      const save = element("button","button button-primary","Сохранить на FunPay");
+      form.append(save);
+      content.replaceChildren(form);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const changes = {};
+        for (const input of form.elements) {
+          if (!input.name) continue;
+          const val = input.type === "checkbox" ? input.checked : input.type === "number" ? input.valueAsNumber : input.value;
+          if (val !== values[input.name]) changes[input.name] = val;
+        }
+        if (!Object.keys(changes).length) return errorAt("panel-error","Нет изменений.");
+        if (!confirm("Сохранить изменения лота #" + lot.id + " на FunPay?")) return;
+        save.disabled = true;
+        try {
+          await api("lot", {lot:lot.id,original:values,changes,currency});
+          if (panel.open && version === panelVersion) panel.close();
+          await refresh();
+          showNotice("Лот #" + lot.id + " сохранён.");
+        } catch(e) { errorAt("panel-error",e.message); }
+        finally { save.disabled = false; }
+      };
+    } catch(e) {
+      if (version === panelVersion) { content.replaceChildren(); errorAt("panel-error",e.message); }
+    }
   }
 
   function orderRow(order) {
@@ -194,6 +273,7 @@
 
   function dataMessage(items, empty) {
     if (data.state === "loading") return "Загрузка…";
+    if (items === null && fetching && data.account) return "Загрузка данных FunPay…";
     if (items === null || data.state === "unavailable") return "Данные недоступны. Попробуйте обновить.";
     if (data.state === "unlinked") return "Подключите FunPay в чате с ботом.";
     if (data.state === "disconnected") return "Переподключите FunPay в настройках аккаунта бота.";
@@ -226,15 +306,361 @@
     container.replaceChildren(...(items.length ? items.map(builder) : [element("p", "empty", message)]));
   }
 
+  let chats = [], plugins = [], chatFilter = "all", pluginFilter = "all";
+  let conversation = null, panelVersion = 0, pending = 0, listVersion = 0;
+  const panel = byId("panel"), thread = byId("thread");
+  const demoMessages = new Map();
+
+  function errorAt(id, message = "") {
+    byId(id).textContent = message;
+    byId(id).hidden = !message;
+  }
+
+  async function api(action, payload = {}) {
+    if (demo || !telegram?.initData) throw Error("Откройте кабинет в Telegram.");
+    const account = data.account?.key;
+    pending++;
+    try {
+      const response = await fetch("/miniapp/api/" + action, {
+        method: "POST", credentials: "omit", cache: "no-store",
+        headers: { Authorization: "tma " + telegram.initData, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, account }),
+      });
+      if ([401, 409].includes(response.status)) {
+        const message = response.status === 401 ? "Сессия истекла. Откройте кабинет заново в Telegram."
+          : "Аккаунт изменился. Обновите кабинет.";
+        resetPrivate();
+        data = { state: "unavailable", settings: {}, orders: null, lots: null };
+        render();
+        showNotice(message);
+        throw Error(message);
+      }
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || "Действие не выполнено.");
+      if (account !== data.account?.key) throw Error("Обновите кабинет.");
+      return result;
+    } catch (e) {
+      if (e instanceof TypeError || e instanceof SyntaxError) throw Error("Нет подтверждения от сервера. Проверьте данные перед повтором.");
+      throw e;
+    } finally { pending--; }
+  }
+
+  function resetPrivate() {
+    listVersion++;
+    for (const modal of [panel, thread, byId("detail")]) if (modal.open) modal.close();
+    conversation = null;
+    chats = []; plugins = [];
+    for (const id of ["chat-list", "plugin-list", "panel-content", "messages", "detail-content"]) byId(id).replaceChildren();
+    byId("reply").value = "";
+  }
+
+  function button(label, fn, css = "button button-secondary") {
+    const node = element("button", css, label);
+    node.type = "button";
+    node.onclick = async () => {
+      node.disabled = true;
+      showNotice("");
+      try { await fn(); }
+      catch (e) { showNotice(e.message); }
+      finally { node.disabled = false; }
+    };
+    return node;
+  }
+
+  function toggle(enabled, title, action) {
+    const control = button("", action, "switch");
+    control.setAttribute("role", "switch");
+    control.setAttribute("aria-label", title);
+    control.setAttribute("aria-checked", String(enabled));
+    return control;
+  }
+
   function drawSettings(id, fields) {
     const known = fields.filter(([key]) => Object.hasOwn(data.settings, key));
     renderRows(byId(id), known, ([key, title, symbol]) => {
       const enabled = data.settings[key];
       const row = element("div", "setting-row");
-      row.append(tile(symbol, "blue"), element("strong", "row-title", title),
-        element("span", "status " + (enabled ? "on" : ""), enabled ? "Включено" : "Выключено"));
+      const control = toggle(enabled, title, async () => {
+        settingsVersion++;
+        if (demo) data.settings[key] = !enabled;
+        else data.settings = (await api("settings", { name: key, value: !enabled })).settings;
+        drawSettings(id, fields);
+        byId("feedback").textContent = title + (data.settings[key] ? " включено" : " выключено");
+        telegram?.HapticFeedback?.selectionChanged();
+      });
+      control.disabled = !data.account;
+      row.append(tile(symbol, "blue"), element("strong", "row-title", title), control);
       return row;
     }, dataMessage([], "Настройки появятся после подключения."));
+  }
+
+  function drawPlugins() {
+    const installed = plugins.filter(p => p.installed).length;
+    byId("plugin-count").textContent = "Установлено " + installed + " · Активно " + plugins.filter(p => p.enabled).length;
+    const items = plugins.filter(p => pluginFilter === "all" || p.installed === (pluginFilter === "installed"));
+    renderRows(byId("plugin-list"), items, p => {
+      const card = element("article", "panel plugin");
+      const head = element("div", "panel-head");
+      const label = element("div");
+      label.append(element("h2", "", p.name), element("p", "", "v" + p.version));
+      head.append(label);
+      if (p.installed) head.append(toggle(p.enabled, p.name, () => changePlugin(p, "enable")));
+      else head.append(tile("plug", "blue"));
+      card.append(head, element("p", "description", p.description));
+      const actions = element("div", "plugin-actions");
+      if (!p.installed) actions.append(button("Установить", () => changePlugin(p, "install"), "button button-primary"));
+      else {
+        if (p.settings && p.enabled) actions.append(button("Настроить", () => openPanel(p.name, {tool:"plugin", uuid:p.uuid})));
+        else actions.append(element("small", "", p.enabled ? "Без настроек" : "Выключен"));
+        actions.append(button("Удалить", () => changePlugin(p, "delete"), "remove"));
+      }
+      card.append(actions);
+      return card;
+    }, dataMessage([], pluginFilter === "installed" ? "Выберите плагин в каталоге." : "Нет доступных плагинов."));
+  }
+
+  async function changePlugin(p, action) {
+    if (action === "delete" && !confirm("Удалить " + p.name + " вместе с его данными?")) return;
+    if (demo) {
+      p.installed = action !== "delete";
+      p.enabled = action === "install" || (action === "enable" && !p.enabled);
+    } else {
+      plugins = (await api("plugin", {action, uuid:p.uuid, value:!p.enabled, confirm:action === "delete" ? p.uuid : null})).plugins;
+    }
+    drawPlugins();
+  }
+
+  function openPanel(title, start) {
+    if (!data.account) return showNotice(dataMessage([], "Подключите FunPay."));
+    byId("panel-title").textContent = title;
+    if (!panel.open) panel.showModal();
+    panel.removeAttribute("aria-busy");
+    const version = ++panelVersion;
+    const content = byId("panel-content");
+    const step = async payload => {
+      if (version !== panelVersion || !panel.open || panel.hasAttribute("aria-busy")) return;
+      panel.setAttribute("aria-busy","true");
+      errorAt("panel-error");
+      const wait = element("p","loading","Загрузка…");
+      content.prepend(wait);
+      try {
+        const result = await api("menu", payload);
+        if (!panel.open || version !== panelVersion) return;
+        content.replaceChildren();
+        for (const block of result.blocks) {
+          content.append(element("p","menu-text",block.text));
+          for (const row of block.rows) {
+            const group = element("div","menu-row");
+            for (const item of row) group.append(button(item.label, () => step({step:result.step, button:item.id})));
+            content.append(group);
+          }
+        }
+        for (const alert of result.alerts) content.append(element("p","menu-text",alert));
+        if (result.prompt) {
+          const form = element("form","menu-input");
+          const secret = /(?:введите|отправьте|пришлите)[^\n]*токен/i.test(content.textContent);
+          const input = element(secret ? "input" : "textarea");
+          if (secret) input.type = "password";
+          input.maxLength = 12000;
+          input.autocomplete = "off";
+          input.required = true;
+          input.placeholder = "Введите значение";
+          const submit = element("button","button button-primary","Продолжить");
+          form.append(input, submit);
+          form.onsubmit = e => { e.preventDefault(); if (input.value.trim()) step({step:result.step,text:input.value}); };
+          content.append(form);
+        }
+        if (!content.childElementCount) content.append(element("p","menu-text","Ответ не получен. Проверьте состояние в боте."));
+        panel.scrollTop = 0;
+      } catch (e) { errorAt("panel-error",e.message); }
+      finally { wait.remove(); if (version === panelVersion) panel.removeAttribute("aria-busy"); }
+    };
+    content.replaceChildren();
+    errorAt("panel-error");
+    if (demo) content.append(element("p","menu-text","В демо доступны примеры чатов и переключатели. Для работы с реальными данными откройте кабинет в Telegram."));
+    else step(start);
+  }
+
+  function drawChats() {
+    const q = byId("chat-search").value.toLowerCase().trim();
+    const filtered = chats.filter(c => (chatFilter === "all" || c.unread) && (c.name + " " + c.text).toLowerCase().includes(q));
+    byId("chat-count").textContent = "Диалогов " + chats.length + " · Непрочитанных " + chats.filter(c => c.unread).length;
+    renderRows(byId("chat-list"), filtered, chat => {
+      const node = button("", () => openChat(chat), "order-row chat-row");
+      const summary = element("span");
+      summary.append(element("strong","row-title",chat.name),element("span","row-meta",chat.text));
+      node.append(element("span","avatar",chat.name[0].toUpperCase()),summary);
+      if (chat.unread) node.append(element("span","status on","Новое"));
+      else node.append(icon("arrow"));
+      return node;
+    }, dataMessage([], "Нет подходящих диалогов."));
+  }
+
+  function openChat(chat) {
+    const c = conversation = { chat, messages:new Map(), loading:false, sending:false };
+    byId("thread-name").textContent = chat.name;
+    byId("reply").value = "";
+    byId("photo").value = "";
+    byId("older").hidden = true;
+    byId("messages").replaceChildren(element("p","empty","Загрузка…"));
+    errorAt("chat-error");
+    thread.showModal();
+    return historyPage(c);
+  }
+
+  function displayMessages(c, stick, older = false) {
+    const list = byId("timeline"), oldHeight = list.scrollHeight;
+    const messages = [...c.messages.values()].sort((a,b) => Number(a.id) - Number(b.id));
+    renderRows(byId("messages"),messages,m => {
+      const bubble = element("div","bubble" + (m.mine ? " mine" : ""));
+      bubble.append(element("small","",m.mine ? "Вы" : m.author),element("p","",m.text));
+      if (m.image) {
+        const link = element("a","text-link","Открыть изображение ↗");
+        if (/^https:\/\//i.test(m.image)) {
+          link.href = m.image; link.target = "_blank"; link.rel = "noopener noreferrer";
+          bubble.append(link);
+        }
+      }
+      return bubble;
+    }, "Сообщений пока нет.");
+    if (older) list.scrollTop += list.scrollHeight - oldHeight;
+    else if (stick) list.scrollTop = list.scrollHeight;
+  }
+
+  async function historyPage(c, older = false) {
+    if (!c || c.loading || c.sending) return;
+    c.loading = true;
+    const before = older ? [...c.messages.keys()].sort((a,b)=>Number(a)-Number(b))[0] : undefined;
+    try {
+      const messages = demo ? demoMessages.get(c.chat.id) : (await api("history", {chat:c.chat.id, before})).messages;
+      if (conversation !== c) return;
+      const list = byId("timeline");
+      const stick = !c.messages.size || list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+      if (!c.messages.size || older) byId("older").hidden = demo || !messages.length;
+      messages.forEach(m => c.messages.set(m.id,m));
+      displayMessages(c,stick,older);
+      if (!c.sendFailed) errorAt("chat-error");
+    } catch (e) {
+      if (conversation === c) {
+        if (!c.messages.size) byId("messages").replaceChildren();
+        errorAt("chat-error",e.message);
+      }
+    } finally { c.loading = false; }
+  }
+
+  async function sendReply(photo) {
+    const c = conversation, input = byId("reply"), text = input.value.trim();
+    if (!c || c.sending || (!photo && !text)) return;
+    c.sending = true;
+    const fields = [...byId("compose").elements];
+    fields.forEach(node => node.disabled = true);
+    try {
+      let sent;
+      if (photo) {
+        if (demo) throw Error("Фото можно отправить в Telegram-кабинете.");
+        if (photo.size > 4194304 || !["image/jpeg","image/png"].includes(photo.type)) throw Error("Нужен JPEG или PNG до 4 МБ.");
+        const image = await new Promise((resolve,reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = () => reject(Error("Не удалось прочитать файл."));
+          reader.readAsDataURL(photo);
+        });
+        if (conversation !== c) return;
+        sent = (await api("image",{chat:c.chat.id,image})).sent;
+      } else if (demo) {
+        sent = {id:String(Date.now()),text,mine:true};
+        demoMessages.get(c.chat.id).push(sent);
+      } else sent = (await api("send",{chat:c.chat.id,text})).sent;
+      if (conversation !== c) return;
+      if (!photo) input.value = "";
+      c.sendFailed = false;
+      errorAt("chat-error");
+      c.messages.set(sent.id,sent);
+      c.chat.text = photo ? "Изображение" : text;
+      c.chat.unread = false;
+      drawChats();
+      displayMessages(c,true);
+    } catch(e) {
+      if (conversation === c) { c.sendFailed = true; errorAt("chat-error",e.message); }
+    } finally {
+      c.sending = false;
+      fields.forEach(node => node.disabled = false);
+    }
+  }
+
+  async function loadList(silent = false) {
+    if (!["chats","plugins"].includes(visiblePage)) return;
+    const isChat = visiblePage === "chats";
+    const list = byId(isChat ? "chat-list" : "plugin-list");
+    const version = ++listVersion;
+    if (!data.account) return list.replaceChildren(element("p","empty",dataMessage([],"Подключите FunPay.")));
+    if (!silent) list.replaceChildren(element("p","empty","Загрузка…"));
+    try {
+      const result = demo ? {chats,plugins} : await api(visiblePage);
+      if (version !== listVersion) return;
+      if (isChat) { chats = result.chats; drawChats(); }
+      else { plugins = result.plugins; drawPlugins(); }
+    } catch(e) {
+      if (version === listVersion && !silent) list.replaceChildren(element("p","empty",e.message));
+    }
+  }
+
+  function setup() {
+    if (demo) {
+      chats = ["FrostFox","arcadia","wintercat","redfall"].map((name,i) => {
+        const text = ["Добрый вечер! Товар в наличии?","Спасибо, всё получил!","Когда будет пополнение?","Заказ оплатил"][i];
+        demoMessages.set(String(i), [{id:"1",text,author:name}]);
+        return {id:String(i),name,text,unread:i%2===0};
+      });
+      plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin"].map((name,i) => ({
+        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.1.0","1.0.0","1.0.0"][i],
+        description:["Помощник покупателям выбранных лотов","Автоматические SMM-заказы","Ответ на команду #status","Массовое управление лотами"][i]
+      }));
+    }
+    document.querySelectorAll("[data-tool]").forEach(node => node.onclick = () => openPanel(node.textContent.trim(),{tool:node.dataset.tool}));
+    document.querySelectorAll('a[href^="#"]').forEach(link => link.addEventListener("click", event => {
+      if (link.hash.slice(1) === visiblePage) { event.preventDefault(); scrollTo(0,0); }
+    }));
+    byId("panel-close").onclick = () => panel.close();
+    panel.onclose = async () => {
+      panelVersion++;
+      byId("panel-content").replaceChildren();
+      if (demo || !data.account || visiblePage !== "bot") return;
+      try {
+        settingsVersion++;
+        data.settings = (await api("settings")).settings;
+        drawSettings("settings-list", automate);
+        drawSettings("notifications-list", notifications);
+      } catch(e) { showNotice(e.message); }
+    };
+    byId("thread-close").onclick = () => thread.close();
+    thread.onclose = () => { conversation = null; byId("messages").replaceChildren(); };
+    byId("older").onclick = () => historyPage(conversation,true);
+    byId("attach").onclick = () => byId("photo").click();
+    byId("photo").onchange = e => {
+      const file = e.target.files[0];
+      if (file && confirm("Отправить фото в чат с " + conversation.chat.name + "?")) sendReply(file);
+      e.target.value = "";
+    };
+    byId("compose").onsubmit = e => { e.preventDefault(); sendReply(); };
+    byId("chat-search").oninput = drawChats;
+    bindFilter("chat-filters", v => { chatFilter = v; drawChats(); });
+    bindFilter("plugin-filters", v => { pluginFilter = v; drawPlugins(); });
+    byId("accounts").onchange = async e => {
+      const select = e.target;
+      select.disabled = true;
+      try {
+        await api("switch",{target:select.value});
+        resetPrivate();
+        location.reload();
+      } catch(err) { showNotice(err.message); select.value = data.account?.key || ""; }
+      finally { select.disabled = false; }
+    };
+    setInterval(() => {
+      if (document.hidden || pending || demo || !data.account) return;
+      if (conversation) historyPage(conversation);
+      else if (visiblePage === "chats") loadList(true);
+    }, 12000);
   }
 
   function render() {
@@ -243,7 +669,7 @@
     byId("demo-label").hidden = !demo;
     byId("side-status").textContent = statuses[data.state];
     byId("hero-account").textContent = account?.name || "FunPay";
-    const heroCopy = account ? "Следите за оплатой и выполнением заказов." : statuses[data.state];
+    const heroCopy = account ? new Intl.DateTimeFormat("ru-RU", { timeZone: moscow, day:"numeric", month:"long", year:"numeric" }).format(new Date()) : statuses[data.state];
     byId("hero-copy").textContent = heroCopy;
     byId("avatar").textContent = Array.from(account?.name || data.user?.name || "F")[0].toUpperCase();
     byId("metric-balance").textContent = money(account?.balance, account?.currency);
@@ -256,6 +682,9 @@
     if (profileLink) byId("profile-link").href = profileLink;
     byId("return-to-bot").hidden = !telegram?.initData || demo;
 
+    const select = byId("accounts");
+    select.hidden = !(data.accounts?.length > 1);
+    select.replaceChildren(...(data.accounts || []).map(a => new Option(a.name, a.key, false, a.key === account?.key)));
     drawActivity();
     renderRows(byId("recent-orders"), (data.orders || []).slice(0, 4), orderRow, dataMessage(data.orders, "Пока нет заказов"));
     drawOrders();
@@ -299,6 +728,7 @@
         id: String(8000 + index), title, category, section, price, amount, auto, currency: "RUB", kind: "common",
       })),
       settings: {
+        ...Object.fromEntries([...automate,...notifications].map(([key]) => [key,false])),
         auto_delivery_enabled: true, autoreply_enabled: true, auto_raise_enabled: false,
         keep_online_enabled: true, notify_new_orders: true, notify_messages: false, notify_delivery: true,
       },
@@ -313,8 +743,9 @@
   async function refresh() {
     if (fetching) return;
     if (demo) {
-      data = demoData();
+      if (!data.account) data = demoData();
       render();
+      loadList();
       byId("feedback").textContent = "Демо-данные обновлены.";
       return;
     }
@@ -330,33 +761,32 @@
     refreshButton.setAttribute("aria-busy", "true");
     showNotice("");
     try {
-      const response = await fetch("/miniapp/api/snapshot", {
-        method: "POST",
-        headers: { Authorization: "tma " + telegram.initData },
-        credentials: "omit",
-        cache: "no-store",
-      });
-      if (response.status === 401 || response.status === 409) {
-        if (byId("detail").open) byId("detail").close();
-        data = { state: "unavailable", account: null, orders: null, lots: null, settings: {} };
+      if (!data.account) {
+        data = await api("snapshot?fast=1");
         render();
-        showNotice(response.status === 401
-          ? "Сессия истекла. Закройте мини-апп и откройте его снова из меню бота."
-          : "Аккаунт FunPay изменился. Обновите данные.");
+        loadList();
+      } else if (["chats","plugins"].includes(visiblePage)) {
+        await loadList();
         return;
       }
-      if (!response.ok) throw new Error("Сервер недоступен");
-      data = await response.json();
+      if (!data.account) return;
+      const version = settingsVersion;
+      const snapshot = await api("snapshot");
+      if (snapshot.account?.key !== data.account.key) resetPrivate();
+      else if (version !== settingsVersion) snapshot.settings = data.settings;
+      data = snapshot;
+      fetching = false;
       render();
       byId("feedback").textContent = "Данные обновлены.";
-    } catch {
+    } catch (e) {
       if (data.state === "loading") {
         data = { state: "unavailable", account: null, orders: null, lots: null, settings: {} };
         render();
       }
-      showNotice("Не удалось обновить кабинет. Попробуйте ещё раз.");
+      showNotice(e.message);
     } finally {
       fetching = false;
+      if (data.account && (data.orders === null || data.lots === null)) render();
       refreshButton.disabled = false;
       refreshButton.removeAttribute("aria-busy");
     }
@@ -365,8 +795,12 @@
   function navigate() {
     const hash = location.hash.slice(1);
     const page = Object.hasOwn(pageTitles, hash) ? hash : "overview";
-    if (visiblePage === page) return;
+    if (visiblePage === page) { scrollTo(0,0); return; }
+    listVersion++;
     visiblePage = page;
+    if (thread.open) thread.close();
+    if (panel.open) panel.close();
+    loadList();
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;
     for (const link of document.querySelectorAll("[data-nav]")) {
       if (link.dataset.nav === page) link.setAttribute("aria-current", "page");
@@ -397,9 +831,10 @@
   if (telegram?.initData && !demo) {
     telegram.ready();
     telegram.expand();
-    telegram.setHeaderColor("#0c1018");
-    telegram.setBackgroundColor("#0c1018");
+    telegram.setHeaderColor("#081924");
+    telegram.setBackgroundColor("#081924");
   }
+  setup();
   navigate();
   render();
   refresh();

@@ -1601,15 +1601,15 @@ def test_official_plugin_seed_refreshes_already_installed_sources():
         for _query, args in refreshes
         if args[0] == AI_ASSISTANT_PLUGIN_UUID
     )
-    assert ai_assistant[3] == "1.0.0"
-    assert 'VERSION = "1.0.0"' in ai_assistant[5]
+    assert ai_assistant[3] == "1.0.1"
+    assert 'VERSION = "1.0.1"' in ai_assistant[5]
     emerald_promo = next(
         args
         for _query, args in refreshes
         if args[0] == EMERALD_PROMO_PLUGIN_UUID
     )
-    assert emerald_promo[3] == "1.0.4"
-    assert 'VERSION = "1.0.4"' in emerald_promo[5]
+    assert emerald_promo[3] == "1.1.0"
+    assert 'VERSION = "1.1.0"' in emerald_promo[5]
 
 
 def test_catalog_description_validation_and_publisher_name():

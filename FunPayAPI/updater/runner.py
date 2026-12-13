@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 import threading
-from typing import TYPE_CHECKING, Generator
+from typing import TYPE_CHECKING, Generator, Callable
 
 import requests
 
@@ -610,7 +610,7 @@ class Runner:
     def listen(self, requests_delay: int | float = 6.0,
                ignore_exceptions: bool = True,
                stop_event: threading.Event | None = None,
-               refresh_interval: int | float = 2700) -> Generator[InitialChatEvent | ChatsListChangedEvent |
+               refresh_interval: int | float | Callable[[], float] = 2700) -> Generator[InitialChatEvent | ChatsListChangedEvent |
                                                             LastChatMessageChangedEvent | NewMessageEvent |
                                                             InitialOrderEvent | OrdersListChangedEvent | NewOrderEvent |
                                                             OrderStatusChangedEvent]:
@@ -638,7 +638,8 @@ class Runner:
         while not stop_event.is_set():
             start_time = time.time()
             try:
-                if time.time() - last_refresh >= refresh_interval:
+                interval = refresh_interval() if callable(refresh_interval) else refresh_interval
+                if time.time() - last_refresh >= interval:
                     self.account.get(update_phpsessid=True)
                     last_refresh = time.time()
                 if not (self.__orders_counters and self.__chat_bookmarks):

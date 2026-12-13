@@ -1,8 +1,10 @@
-"""Private, read-only FunPay dashboard inside Telegram."""
+"""Private FunPay dashboard inside Telegram."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import hmac
 import json
 import logging
@@ -12,8 +14,10 @@ from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlsplit
+from weakref import WeakValueDictionary
 
 from aiohttp import web
+from miniapp_controls import Controls, ControlError
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -31,7 +35,9 @@ SETTINGS = (
     "keep_online_enabled",
     "notify_new_orders",
     "notify_messages",
-    "notify_delivery",
+    "notify_delivery", "notify_order_status", "notify_reviews", "notify_lots_raise",
+    "notify_system", "autoreply_new_chats_only", "review_reply_enabled",
+    "multi_delivery_enabled", "delivery_auto_restore", "delivery_auto_disable",
 )
 
 
@@ -112,11 +118,62 @@ def load_market_data(runtime: AccountRuntime) -> dict[str, Any]:
     return data
 
 
+def positive_id(raw: Any) -> int:
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 19 and 0 < int(raw) < 2**63:
+        return int(raw)
+    raise ControlError("Неверный номер.")
+
+
+def message_data(message, account_id):
+    return {"id": str(message.id), "author": message.author or "FunPay",
+            "mine": message.author_id == account_id, "text": message.text or "",
+            "image": message.image_link}
+
+
+def edit_lot(account, lot_id, body):
+    """Update only editable fields on a fresh copy. Never serialize delivery secrets."""
+    lots = account.get_user(account.id).get_lots()
+    if not any(lot.id == lot_id and lot.subcategory.type.name == "COMMON" for lot in lots):
+        raise ControlError("Обычный лот не найден в вашем профиле.")
+    fields = account.get_lot_fields(lot_id)
+    values = {"price": fields.price, "active": fields.active}
+    if not fields.auto_delivery and fields.amount is not None:
+        values["amount"] = fields.amount
+    for field, key in (("title_ru", "fields[summary][ru]"), ("description_ru", "fields[desc][ru]"),
+                       ("title_en", "fields[summary][en]"), ("description_en", "fields[desc][en]")):
+        if key in fields.fields:
+            values[field] = getattr(fields, field)
+    if "changes" not in body:
+        return {"values": values, "currency": fields.currency.name}
+    changes = body["changes"]
+    if not isinstance(changes, dict) or not changes or changes.keys() - values.keys():
+        raise ControlError("Проверьте поля лота.")
+    if body.get("original") != values or body.get("currency") != fields.currency.name:
+        raise ControlError("Лот изменился. Откройте карточку заново.")
+    for key, value in changes.items():
+        if key == "price":
+            if type(value) not in (int, float) or not 0 < value <= 1_000_000_000:
+                raise ControlError("Укажите положительную цену.")
+        elif key == "active":
+            if type(value) is not bool:
+                raise ControlError("Неверное состояние лота.")
+        elif key == "amount":
+            if type(value) is not int or not 0 <= value <= 2_147_483_647:
+                raise ControlError("Укажите целое количество.")
+        elif not isinstance(value, str) or len(value) > 12000:
+            raise ControlError("Проверьте текст объявления.")
+        setattr(fields, key, value)
+    account.save_lot(fields)
+    return {"ok": True}
+
+
 class Dashboard:
     def __init__(self, token: str, db: Database, manager: RuntimeManager):
         self.secret = hmac.digest(b"WebAppData", token.encode(), "sha256")
         self.db = db
         self.manager = manager
+        self.controls = Controls(manager)
+        self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.market_cache: OrderedDict[
             int, tuple[AccountRuntime, float, asyncio.Task[dict[str, Any]]]
         ] = OrderedDict()
@@ -142,15 +199,116 @@ class Dashboard:
         except TimeoutError:
             return {"orders": None, "lots": None}
 
-    async def snapshot(self, request: web.Request) -> web.Response:
+    def identity(self, request: web.Request) -> dict[str, Any]:
         scheme, _, init_data = request.headers.get("Authorization", "").partition(" ")
         try:
-            if scheme.lower() != "tma":
-                raise ValueError("Missing Telegram authorization")
-            user = telegram_identity(init_data, self.secret)
-        except (ValueError, OverflowError):
-            return self.response({"error": "telegram_auth"}, status=401)
+            if scheme.lower() == "tma":
+                return telegram_identity(init_data, self.secret)
+        except (ValueError, OverflowError, RecursionError):
+            pass
+        raise web.HTTPUnauthorized(text='{"error":"telegram_auth"}', content_type="application/json")
 
+    async def api(self, request: web.Request) -> web.Response:
+        uid = self.identity(request)["id"]
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            return self.response({"error": "Неверные данные."}, 400)
+        action = request.match_info["action"]
+        lock = self.locks.setdefault(uid, asyncio.Lock())
+        if lock.locked() and action in {"chats", "history"}:
+            return self.response({"error": "Дождитесь окончания операции."}, 429)
+        try:
+            async with lock:
+                runtime = self.manager.get(uid)
+                if (not runtime or body.get("account") != str(runtime.account_key)
+                        or runtime.telegram_id != uid):
+                    return self.response({"error": "account_changed"}, 409)
+                result = await self.perform(uid, runtime, action, body)
+                if action != "switch" and self.manager.get(uid) is not runtime:
+                    return self.response({"error": "account_changed"}, 409)
+                return self.response(result)
+        except ControlError as exc:
+            return self.response({"error": str(exc)}, 400)
+        except Exception as exc:
+            # Never log message bodies, tokens, or upstream URLs.
+            logger.warning("Mini App %s failed (%s)", action, type(exc).__name__)
+            return self.response({"error": "Операция не подтверждена. Обновите данные перед повтором."}, 502)
+
+    async def perform(self, uid, runtime, action, body):
+        if action == "switch":
+            target = positive_id(body.get("target"))
+            if not await self.db.get_marketplace_account(uid, "funpay", target):
+                raise ControlError("Аккаунт недоступен.")
+            await self.manager.activate_account(uid, "funpay", target)
+            self.controls.flows.pop(uid, None)
+            return {"ok": True}
+        if action == "settings":
+            name, value = body.get("name"), body.get("value")
+            if name is not None:
+                if name not in SETTINGS or type(value) is not bool:
+                    raise ControlError("Недопустимая настройка.")
+                await self.db.set_flag(uid, name, value)
+                if name in ("keep_online_enabled", "auto_raise_enabled"):
+                    for current in self.manager.funpay_account_runtimes.copy().values():
+                        if current.telegram_id == uid:
+                            setattr(current, name, value)
+            row = await self.db.get_user(uid)
+            return {"settings": {key: bool(row[key]) for key in SETTINGS}}
+        if action == "plugins":
+            return {"plugins": self.controls.catalog(uid)}
+        if action == "plugin":
+            return await self.controls.manage(uid, runtime, body)
+        if action == "menu":
+            result = await self.controls.menu(uid, runtime, body)
+            if "tool" not in body:
+                self.market_cache.pop(id(runtime), None)
+            return result
+        account = runtime.account
+        if action == "lot":
+            result = await asyncio.to_thread(edit_lot, account, positive_id(body.get("lot")), body)
+            if result.get("ok"):
+                self.market_cache.pop(id(runtime), None)
+            return result
+        if action == "chats":
+            chats = await asyncio.to_thread(account.get_chats, True)
+            return {"chats": [
+                {"id": str(chat.id), "name": chat.name or str(chat.id),
+                 "text": chat.last_message_text or "Изображение", "unread": chat.unread}
+                for chat in sorted(chats.copy().values(), key=lambda c: c.node_msg_id, reverse=True)
+            ]}
+        if action in ("history", "send", "image"):
+            chat_id = positive_id(body.get("chat"))
+            chat = account.get_chat_by_id(chat_id)
+            if not chat:
+                raise ControlError("Обновите список чатов и выберите диалог.")
+            if action == "history":
+                before = positive_id(body["before"]) if body.get("before") else None
+                messages = await asyncio.to_thread(account.get_chat_history, chat_id, before, chat.name)
+                return {"messages": [
+                    message_data(m, account.id) for m in sorted(messages, key=lambda m: m.id)
+                    if before is None or m.id < before
+                ]}
+            if action == "send":
+                text = body.get("text")
+                if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
+                    raise ControlError("Введите от 1 до 4000 символов.")
+                sent = await asyncio.to_thread(account.send_message, chat_id, text.strip(), chat.name)
+            else:
+                try:
+                    image = base64.b64decode(body.get("image", ""), validate=True)
+                except (TypeError, ValueError):
+                    image = b""
+                if not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or len(image) > 4 * 1024**2:
+                    raise ControlError("Выберите PNG или JPEG до 4 МБ.")
+                sent = await asyncio.to_thread(account.send_image, chat_id, io.BytesIO(image), chat.name)
+            return {"sent": message_data(sent, account.id)}
+        raise ControlError("Неизвестная операция.")
+
+    async def snapshot(self, request: web.Request) -> web.Response:
+        user = self.identity(request)
         telegram_id = user["id"]
         runtime = self.manager.get(telegram_id)
         row = await self.db.get_user(telegram_id)
@@ -167,7 +325,11 @@ class Dashboard:
                 payload["state"] = "disconnected"
             return self.response(payload)
 
-        market = await self.market_data(runtime)
+        payload["accounts"] = [
+            {"key": str(item["id"]), "name": item["label"]}
+            for item in await self.db.list_marketplace_accounts(telegram_id, "funpay")
+        ]
+        market = await self.market_data(runtime) if "fast" not in request.query else {"orders": None, "lots": None}
         if self.manager.get(telegram_id) is not runtime:
             return self.response({"error": "account_changed"}, status=409)
 
@@ -176,6 +338,7 @@ class Dashboard:
         payload["state"] = "connected"
         payload["account"] = {
             "id": str(account.id),
+            "key": str(runtime.account_key),
             "name": account.username or runtime.account_label,
             "balance": account.total_balance,
             "currency": getattr(account.currency, "name", None),
@@ -214,20 +377,22 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "hero.webp", "accent.webp"}:
+        if name not in {"app.css", "app.js", "hero.webp", "accent.webp", "winter.svg", "lights.svg"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 
     async def health(request: web.Request) -> web.Response:
         return web.Response(text="ok")
 
-    app = web.Application(middlewares=[security_headers], client_max_size=1024)
+    app = web.Application(middlewares=[security_headers], client_max_size=6 * 1024**2)
     app.router.add_get("/", index)
     app.router.add_get("/miniapp", index)
     app.router.add_get("/miniapp/", index)
     app.router.add_get("/miniapp/{name}", asset)
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
+
+    app.router.add_post("/miniapp/api/{action:chats|history|send|image|plugin|plugins|menu|settings|switch|lot}", dashboard.api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()

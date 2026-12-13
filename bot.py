@@ -194,7 +194,7 @@ READY_PLUGINS = (
         AI_ASSISTANT_PLUGIN_UUID,
         "AIAssistant.py",
         "AI Assistant",
-        "1.0.0",
+        "1.0.1",
         "AI-помощник покупателям для выбранных лотов",
         "Подключается к Anthropic-совместимому Messages API через официальный Python SDK. "
         "Для каждого лота хранит отдельный системный промпт и отвечает покупателю, когда "
@@ -206,7 +206,7 @@ READY_PLUGINS = (
         EMERALD_PROMO_PLUGIN_UUID,
         "EmeraldPromo.py",
         "Emerald Promo",
-        "1.0.4",
+        "1.1.0",
         "Продажа и бесплатная выдача промокодов EmeraldAI",
         "Подключается к Emerald Seller API, выдаёт один промокод на весь оплаченный заказ "
         "с учётом количества товара, поддерживает несколько лотов, одноразовую команду #free "
@@ -230,7 +230,7 @@ READY_PLUGINS = (
         SPOTIFY_ACCOUNT_SHOP_PLUGIN_UUID,
         "SpotifyAccountShop.py",
         "Spotify Account Shop",
-        "1.0.0",
+        "1.0.5",
         "Склад Spotify-аккаунтов с автовыдачей по привязанным лотам",
         "Принимает товар в формате почта:пароль или почта:пароль:ключ активации, "
         "хранит позиции со сроком подписки и привязкой одного или нескольких лотов. "
@@ -3019,7 +3019,7 @@ def format_chat_history(chat: Any, account_id: int) -> list[str]:
         if item.text:
             body = html.escape(clipped(body, 2600))
         message_block = (
-            f"<code>{body}</code>"
+            f"<pre>{body}</pre>"
             if incoming and item.text
             else f"<blockquote>{body}</blockquote>"
         )
@@ -3827,7 +3827,7 @@ class RuntimeManager:
                 requests_delay=4.0,
                 ignore_exceptions=True,
                 stop_event=runtime.stop_event,
-                refresh_interval=2700 if runtime.keep_online_enabled else float("inf"),
+                refresh_interval=lambda: 2700 if runtime.keep_online_enabled else float("inf"),
             ):
                 if runtime.stop_event.is_set():
                     break
@@ -7691,10 +7691,9 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await db.set_flag(callback.from_user.id, column, not row[column])
         await callback.answer("Сохранено")
         if column == "keep_online_enabled":
-            try:
-                await manager.start(callback.from_user.id)
-            except Exception:
-                logger.exception("Не удалось применить настройку поддержания сессии")
+            for runtime in manager.funpay_account_runtimes.copy().values():
+                if runtime.telegram_id == callback.from_user.id:
+                    runtime.keep_online_enabled = not row[column]
             await show_account(callback.message, callback.from_user.id)
         elif column == "auto_raise_enabled":
             runtime = manager.get(callback.from_user.id)
@@ -7759,8 +7758,8 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             await message.answer("❌ Нужен числовой ID чата.")
             return
         try:
-            chat = await message.bot.get_chat(chat_id)
-            member = await message.bot.get_chat_member(chat_id, message.from_user.id)
+            chat = await manager.bot.get_chat(chat_id)
+            member = await manager.bot.get_chat_member(chat_id, message.from_user.id)
             member_status = getattr(member.status, "value", str(member.status))
             if member_status not in {"administrator", "creator"}:
                 await message.answer(
@@ -7768,7 +7767,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 )
                 return
             title = getattr(chat, "title", None) or getattr(chat, "full_name", None) or str(chat_id)
-            await message.bot.send_message(
+            await manager.bot.send_message(
                 chat_id,
                 "✅ Этот чат подключён для уведомлений FunPay/Playerok.",
             )
@@ -11776,6 +11775,10 @@ BIND_TO_NEW_MESSAGE = [on_message]
         await callback.answer("Действие устарело или не поддерживается", show_alert=True)
 
     return router
+
+
+# Keep the UI handlers separate from the polling startup hooks in run_bot.
+build_miniapp_router = build_router
 
 
 async def main() -> None:

@@ -6,6 +6,7 @@ import importlib.util
 import logging
 import re
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +90,7 @@ class PluginData:
     telethon_enabled: bool = False
     commands: dict[str, str] = field(default_factory=dict)
     hooks: dict[str, list[Callable[..., Any]]] = field(default_factory=dict)
+    initialized: bool = False
 
 
 def convert_markup(value: Any) -> Any:
@@ -116,12 +118,41 @@ class CardinalBotFacade:
         loop: asyncio.AbstractEventLoop,
         enabled_checker: Callable[[str], bool] | None = None,
     ):
-        self._bot = bot
+        self._telegram = bot
+        self._local = threading.local()
+        self._input_lock = threading.RLock()
         self.loop = loop
         self.enabled_checker = enabled_checker
         self.current_plugin_uuid: str | None = None
         self.message_handlers: list[dict[str, Any]] = []
         self.callback_handlers: list[dict[str, Any]] = []
+
+    @property
+    def _bot(self) -> Any:
+        # Only the synchronous menu handler on this thread writes to the panel.
+        # Notifications and plugin background tasks still go to Telegram.
+        return getattr(self._local, "panel", self._telegram)
+
+    def dispatch_panel(self, plugin: PluginData, panel: Any, source: Any,
+                       draft: dict[str, Any], is_text: bool) -> bool:
+        # Bundled Cardinal plugins use module globals for their Telegram wizards.
+        # Keep browser edits separate from a pending prompt in the owner's chat.
+        defaults = {"_pending_input": None, "_draft_rule": {}, "_draft_task": {},
+                    "_draft_lot": {}, "_lot_cache": {}, "_stock_mode": None}
+        with self._input_lock:
+            module = vars(plugin.module)
+            previous = {k: module[k] for k in defaults if k in module}
+            try:
+                for key in previous:
+                    module[key] = draft.get(key, defaults[key])
+                self._local.panel = panel
+                if is_text:
+                    return self._dispatch_message(source, plugin.uuid)
+                return self._dispatch_callback(source, plugin.uuid)
+            finally:
+                del self._local.panel
+                draft.update({k: module[k] for k in previous})
+                module.update(previous)
 
     def _call(self, coroutine: Any) -> Any:
         result = asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout=30)
@@ -218,9 +249,15 @@ class CardinalBotFacade:
         return not func or bool(func(message))
 
     def dispatch_message(self, source: Any) -> bool:
+        with self._input_lock:
+            return self._dispatch_message(source)
+
+    def _dispatch_message(self, source: Any, only: str | None = None) -> bool:
         message = telebot_types.Message(source)
         for handler in self.message_handlers:
             uuid = handler.get("plugin_uuid")
+            if only and uuid != only:
+                continue
             if uuid and self.enabled_checker and not self.enabled_checker(uuid):
                 continue
             if self._message_matches(handler, message):
@@ -229,9 +266,15 @@ class CardinalBotFacade:
         return False
 
     def dispatch_callback(self, source: Any) -> bool:
+        with self._input_lock:
+            return self._dispatch_callback(source)
+
+    def _dispatch_callback(self, source: Any, only: str | None = None) -> bool:
         callback = telebot_types.CallbackQuery(source)
         for handler in self.callback_handlers:
             uuid = handler.get("plugin_uuid")
+            if only and uuid != only:
+                continue
             if uuid and self.enabled_checker and not self.enabled_checker(uuid):
                 continue
             func = handler.get("func")
@@ -599,6 +642,8 @@ class PluginManager:
         await self.dispatch(telegram_id, "BIND_TO_POST_INIT", adapter)
         await self.dispatch(telegram_id, "BIND_TO_PRE_START", adapter)
         await self.dispatch(telegram_id, "BIND_TO_POST_START", adapter)
+        for plugin in plugin_runtime.plugins.values():
+            plugin.initialized = plugin.enabled
         if self.telethon_service:
             for plugin in plugin_runtime.plugins.values():
                 client = self.telethon_service.get_client(telegram_id, plugin.uuid)
@@ -673,6 +718,7 @@ class PluginManager:
                     client,
                     only=plugin.uuid,
                 )
+        plugin.initialized = True
         return plugin
 
     async def dispatch(
@@ -750,8 +796,14 @@ class PluginManager:
                     client,
                     only=uuid,
                 )
+        await self.db.set_plugin_enabled(telegram_id, uuid, next_enabled)
         plugin.enabled = next_enabled
-        await self.db.set_plugin_enabled(telegram_id, uuid, plugin.enabled)
+        if next_enabled and not plugin.initialized:
+            # Plugins disabled at process start have no registered menu handlers.
+            for hook in ("BIND_TO_PRE_INIT", "BIND_TO_POST_INIT",
+                         "BIND_TO_PRE_START", "BIND_TO_POST_START"):
+                await self.dispatch(telegram_id, hook, adapter, only=uuid)
+            plugin.initialized = True
         if self.telethon_service and plugin.telethon_enabled:
             if plugin.enabled:
                 client = await self.telethon_service.start_plugin(telegram_id, uuid)
