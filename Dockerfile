@@ -21,6 +21,7 @@ COPY miniapp ./miniapp
 EXPOSE 3000
 
 RUN useradd --create-home --uid 10001 botuser && chown -R botuser:botuser /app
+RUN mkdir -p /app/plugins_runtime && chown botuser:botuser /app/plugins_runtime
 USER botuser
 
 CMD ["python", "run_bot.py"]

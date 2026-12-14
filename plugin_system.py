@@ -4,8 +4,10 @@ import asyncio
 import configparser
 import importlib.util
 import logging
+import os
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +27,8 @@ from FunPayAPI import events, types
 from telebot import types as telebot_types
 
 logger = logging.getLogger("funpay_bot.plugins")
+
+RUNTIME_ROOT_ENV = "PLUGINS_RUNTIME_DIR"
 
 PLUGIN_FIELDS = (
     "NAME",
@@ -73,6 +77,70 @@ EVENT_HOOKS = {
 
 class PluginValidationError(ValueError):
     pass
+
+
+def _prepare_directory(directory: Path) -> bool:
+    """Создаёт каталог и проверяет, что в него реально можно писать."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        probe = directory / f".write-probe-{os.getpid()}"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def resolve_runtime_root() -> Path:
+    """Возвращает каталог для исходников плагинов.
+
+    По умолчанию это ``plugins_runtime`` рядом с ботом. Если рабочий каталог
+    процесса доступен только для чтения (Procfile-хостинг, контейнер с
+    read-only rootfs, чужой владелец каталога), ``mkdir`` падал с
+    ``Permission denied`` и установка плагина была невозможна. Поэтому путь
+    можно задать через ``PLUGINS_RUNTIME_DIR``, а если ни он, ни каталог по
+    умолчанию недоступны, используется временный каталог пользователя.
+    """
+    default = Path("plugins_runtime")
+    configured = os.getenv(RUNTIME_ROOT_ENV, "").strip()
+    configured_path = Path(configured).expanduser() if configured else None
+
+    candidates: list[Path] = []
+    if configured_path is not None:
+        candidates.append(configured_path)
+    candidates.append(default)
+    candidates.append(Path(tempfile.gettempdir()) / "funpay_plugins_runtime")
+    try:
+        candidates.append(Path.home() / ".funpay_plugins_runtime")
+    except (RuntimeError, KeyError):
+        pass
+
+    for candidate in candidates:
+        if not _prepare_directory(candidate):
+            continue
+        if configured_path is not None and candidate != configured_path:
+            logger.warning(
+                "%s=%s недоступен для записи, исходники плагинов сохраняются в %s.",
+                RUNTIME_ROOT_ENV,
+                configured_path,
+                candidate,
+            )
+        elif candidate != default and configured_path is None:
+            logger.warning(
+                "Каталог %s недоступен для записи, исходники плагинов сохраняются в %s. "
+                "Задайте %s, чтобы выбрать другой путь.",
+                default,
+                candidate,
+                RUNTIME_ROOT_ENV,
+            )
+        return candidate
+
+    logger.error(
+        "Не найден каталог, доступный для записи под исходники плагинов. "
+        "Установите %s в путь, куда процесс бота может писать.",
+        RUNTIME_ROOT_ENV,
+    )
+    return candidates[0]
 
 
 @dataclass
@@ -447,7 +515,7 @@ class PluginManager:
         self.bot = bot
         self.telethon_service = telethon_service
         self.runtimes: dict[int, PluginRuntime] = {}
-        self.root = Path("plugins_runtime")
+        self.root = resolve_runtime_root()
 
     def is_enabled(self, telegram_id: int, uuid: str) -> bool:
         runtime = self.runtimes.get(telegram_id)
@@ -475,9 +543,16 @@ class PluginManager:
 
     def _write_source(self, telegram_id: int, uuid: str, source: str) -> Path:
         directory = self.root / str(telegram_id)
-        directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{uuid}.py"
-        path.write_text(source, encoding="utf-8")
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.write_text(source, encoding="utf-8")
+        except OSError as exc:
+            raise PluginValidationError(
+                f"не удалось сохранить исходник плагина в {directory}: {exc}. "
+                f"Задайте переменную окружения {RUNTIME_ROOT_ENV} в каталог, "
+                "куда процесс бота может писать."
+            ) from exc
         return path
 
     def _load_module(
@@ -848,7 +923,10 @@ class PluginManager:
             sys.modules.pop(plugin.module.__name__, None)
         await self.db.delete_plugin(telegram_id, uuid)
         path = self.root / str(telegram_id) / f"{uuid}.py"
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Не удалось удалить исходник плагина %s", path)
 
     async def stop_runtime(self, telegram_id: int) -> None:
         plugin_runtime = self.runtimes.get(telegram_id)
