@@ -6823,26 +6823,31 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             )
             parsed_pub = parse_funpay_lot_edit_form(resp_pub.content.decode("utf-8", errors="ignore"))
             if parsed_pub.get("params"):
-                params = parsed_pub["params"]
+                params.extend(parsed_pub["params"])
                 has_amount = parsed_pub.get("has_amount", has_amount)
         except Exception as exc:
             logger.warning("Не удалось спарсить публичную страницу FunPay lots/%s: %s", sub_id, exc)
 
-        if not params:
-            try:
-                resp = await asyncio.to_thread(
-                    runtime.account.method,
-                    "get",
-                    f"lots/offerEdit?node={sub_id}",
-                    {},
-                    {},
-                    raise_not_200=True,
-                )
-                parsed = parse_funpay_lot_edit_form(resp.content.decode("utf-8", errors="ignore"))
-                has_amount = parsed.get("has_amount", has_amount)
-                params = parsed.get("params", [])
-            except Exception as exc:
-                logger.warning("Не удалось спарсить форму FunPay offerEdit: %s", exc)
+        # Дополняем параметры приватной формой: обязательные поля (например,
+        # subject/subscribers) могут отсутствовать на публичной странице.
+        try:
+            resp = await asyncio.to_thread(
+                runtime.account.method,
+                "get",
+                f"lots/offerEdit?node={sub_id}",
+                {},
+                {},
+                raise_not_200=True,
+            )
+            parsed = parse_funpay_lot_edit_form(resp.content.decode("utf-8", errors="ignore"))
+            has_amount = parsed.get("has_amount", has_amount)
+            known_names = {item.get("name") for item in params}
+            params.extend(
+                item for item in parsed.get("params", [])
+                if item.get("name") not in known_names
+            )
+        except Exception as exc:
+            logger.warning("Не удалось спарсить форму FunPay offerEdit: %s", exc)
 
         try:
             await loading_msg.delete()
