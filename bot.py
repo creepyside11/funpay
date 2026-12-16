@@ -6644,7 +6644,9 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             f"🎮 Игра/раздел: <b>{html.escape(cat_name)}</b> · <b>{html.escape(subcat_name)}</b>\n"
             f"{params_info}"
             f"💰 Цена: <b>{price}</b>{amount_str}\n\n"
-            "🇷🇺 <b>Русская версия:</b>\n"
+            "🧩 <b>Дополнительные параметры:</b>\n"
+            f"{params_info or 'Нет дополнительных параметров.'}\n"
+            "📝 <b>Описание:</b>\n"
             f"<b>Краткое описание:</b> {html.escape(title_ru)}\n"
             f"<b>Подробное описание:</b>\n{html.escape(desc_ru[:400])}{'...' if len(desc_ru) > 400 else ''}\n\n"
         )
@@ -6816,6 +6818,22 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             )
         except Exception as exc:
             logger.warning("Не удалось спарсить форму FunPay offerEdit: %s", exc)
+
+        # FunPay's node 702 editor requires these two fields. Keep an explicit
+        # fallback so they are still requested if the page markup changes.
+        if sub_id == 702:
+            known = {item.get("name") for item in params}
+            for field_name, label, input_type in (
+                ("fields[subject]", "Предмет", "text"),
+                ("fields[subscribers]", "Количество подписчиков", "number"),
+            ):
+                if field_name not in known:
+                    params.append({
+                        "name": field_name,
+                        "label": label,
+                        "input_type": input_type,
+                        "required": True,
+                    })
 
         try:
             await loading_msg.delete()
@@ -7039,10 +7057,24 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 lot_fields.amount = int(data.get("fp_amount"))
             lot_fields.active = True
 
-            # Применяем выбранные параметры категории (способ передачи, регион, тип и т.д.)
+            # Apply every extra field collected from the user.
             chosen_params = data.get("fp_chosen_params", {})
             if chosen_params:
                 lot_fields.edit_fields(chosen_params)
+
+            # Never send an empty value for the required fields FunPay rejected.
+            missing_required = [
+                label for key, label in (
+                    ("fields[subject]", "Предмет"),
+                    ("fields[subscribers]", "Количество подписчиков"),
+                )
+                if key in lot_fields.fields and not str(lot_fields.fields.get(key) or "").strip()
+            ]
+            if missing_required:
+                raise ValueError(
+                    "Не заполнены обязательные поля: " + ", ".join(missing_required)
+                    + ". Вернитесь к созданию лота и заполните их."
+                )
 
             await asyncio.to_thread(runtime.account.save_lot, lot_fields)
         except Exception as exc:
@@ -7070,7 +7102,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             f"🎮 Игра: <b>{html.escape(cat_name)}</b>\n"
             f"📦 Название: <b>{html.escape(title_ru)}</b>\n"
             f"💰 Цена: <b>{data.get('fp_price')}</b> · Наличие: <b>{data.get('fp_amount')} шт.</b>\n"
-            "🌐 Английская версия автоматически заполнена и сохранена.",
+            "Перевод отключён: сохранён введённый вами текст.",
             reply_markup=keyboard([[("➕ Выставить ещё лот", "fp_lot_create"), ("⬅️ Меню", "menu")]]),
         )
 
