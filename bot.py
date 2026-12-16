@@ -4591,6 +4591,7 @@ class PlayerokItemCreateState(StatesGroup):
 class FunPayLotCreateState(StatesGroup):
     game_search = State()
     param_pick = State()
+    field_value = State()
     title_ru = State()
     desc_ru = State()
     price = State()
@@ -6559,6 +6560,27 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                         })
                         continue
 
+            # Обязательные текстовые / числовые поля (например, subject, subscribers).
+            # Их нельзя пропускать: FunPay отклоняет сохранение, если они пустые.
+            for inp in g.find_all("input"):
+                input_type = (inp.get("type") or "text").lower()
+                if input_type not in {"text", "number", "search", "tel", "url", "email"}:
+                    continue
+                raw_name = inp.get("name") or ""
+                clean_name = (
+                    f"fields[{raw_name[2:]}]" if raw_name.startswith("f-")
+                    else raw_name if raw_name.startswith("fields[")
+                    else f"fields[{raw_name}]" if raw_name else ""
+                )
+                if clean_name and clean_name not in standard_names and clean_name not in seen_names:
+                    seen_names.add(clean_name)
+                    params.append({
+                        "name": clean_name,
+                        "label": label_text or fid.title() or raw_name,
+                        "input_type": input_type,
+                        "required": inp.has_attr("required") or bool(g.select_one(".text-danger, .help-block")),
+                    })
+
             # Выпадающие списки (select)
             sel = g.find("select")
             if sel:
@@ -6605,6 +6627,15 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             return
 
         param = params[idx]
+        if not param.get("options"):
+            await state.set_state(FunPayLotCreateState.field_value)
+            field_kind = "число" if param.get("input_type") == "number" else "текст"
+            await target.answer(
+                f"✍️ <b>Заполните поле: {html.escape(param.get('label', param['name']))}</b>\n"
+                f"Введите {field_kind}. Это поле передаётся в обязательные параметры лота FunPay."
+            )
+            return
+
         await state.set_state(FunPayLotCreateState.param_pick)
         rows = []
         for opt in param.get("options", []):
@@ -6872,6 +6903,36 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         )
         await ask_next_funpay_param(callback.message, state)
 
+    @router.message(FunPayLotCreateState.field_value, F.text)
+    async def funpay_lot_field_value_handler(message: Message, state: FSMContext) -> None:
+        val = message.text.strip()
+        data = await state.get_data()
+        params = data.get("fp_params", [])
+        idx = int(data.get("fp_param_index", 0))
+        if idx >= len(params):
+            await ask_next_funpay_param(message, state)
+            return
+        param = params[idx]
+        if not val:
+            await message.answer("Поле не может быть пустым. Введите значение ещё раз.")
+            return
+        if param.get("input_type") == "number":
+            try:
+                float(val.replace(",", "."))
+            except ValueError:
+                await message.answer("Для этого поля нужно ввести число.")
+                return
+        chosen_params = dict(data.get("fp_chosen_params", {}))
+        chosen_params[param["name"]] = val
+        chosen_labels = dict(data.get("fp_chosen_params_labels", {}))
+        chosen_labels[param.get("label", param["name"])] = val
+        await state.update_data(
+            fp_chosen_params=chosen_params,
+            fp_chosen_params_labels=chosen_labels,
+            fp_param_index=idx + 1,
+        )
+        await ask_next_funpay_param(message, state)
+
     @router.message(FunPayLotCreateState.title_ru, F.text)
     async def funpay_lot_title_ru_handler(message: Message, state: FSMContext) -> None:
         val = message.text.strip()
@@ -6947,7 +7008,17 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         title_en = await translate_text_for_lot(message.from_user.id, title_ru)
         desc_en = await translate_text_for_lot(message.from_user.id, desc_ru)
 
-        await state.update_data(fp_title_en=title_en, fp_desc_en=desc_en)
+        payment_msg_en = await translate_text_for_lot(message.from_user.id, msg_val)
+        if not payment_msg_en:
+            payment_msg_en = (
+                "Thank you for your purchase. Please follow the instructions "
+                "provided in the order chat."
+            )
+        await state.update_data(
+            fp_title_en=title_en,
+            fp_desc_en=desc_en,
+            fp_payment_msg_en=payment_msg_en,
+        )
         try:
             await loading.delete()
         except Exception:
@@ -7002,7 +7073,10 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             lot_fields.description_ru = data.get("fp_desc_ru", "")
             lot_fields.description_en = data.get("fp_desc_en", "")
             lot_fields.payment_msg_ru = data.get("fp_payment_msg", "")
-            lot_fields.payment_msg_en = data.get("fp_payment_msg", "")
+            lot_fields.payment_msg_en = data.get("fp_payment_msg_en") or (
+                "Thank you for your purchase. Please follow the instructions "
+                "provided in the order chat."
+            )
             lot_fields.price = float(data.get("fp_price", 1.0))
             if data.get("fp_amount") is not None:
                 lot_fields.amount = int(data.get("fp_amount"))
