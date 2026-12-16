@@ -48,8 +48,8 @@ class RequestFailedError(Exception):
             value = value.decode("utf-8", errors="replace")
         value = str(value)
         value = re.sub(
-            r"(?i)(golden_key|csrf_token|phpsessid|authorization|cookie)=([^&\\s]+)",
-            r"\\1=HIDDEN",
+            r"(?i)(golden_key|csrf_token|phpsessid|authorization|cookie)=([^&\s]+)",
+            r"\1=HIDDEN",
             value,
         )
         if len(value) > limit:
@@ -64,11 +64,11 @@ class RequestFailedError(Exception):
         response_text = self._safe_debug_text(self.response.text, 2200)
         request_body = self._safe_debug_text(self.request_body, 700)
         return (
-            f"Ошибка запроса к {self.url}.\\n"
-            f"Метод: {self.response.request.method}.\\n"
-            f"Статус-код ответа: {self.status_code}.\\n"
-            f"Ответ FunPay: {response_text}\\n"
-            f"Заголовки запроса: {self.request_headers}\\n"
+            f"Ошибка запроса к {self.url}.\n"
+            f"Метод: {self.response.request.method}.\n"
+            f"Статус-код ответа: {self.status_code}.\n"
+            f"Ответ FunPay: {response_text}\n"
+            f"Заголовки запроса: {self.request_headers}\n"
             f"Тело запроса (фрагмент): {request_body}"
         )
 
