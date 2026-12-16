@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -1592,13 +1592,112 @@ async def _prepare_request(label, func, *args, **kwargs):
             await asyncio.sleep(0.5)
 
 
-async def _prepare(cfg, item, account_lock, correction=None):
+_EMPTY_FIELD = re.compile(r"заполните|обязательн|выберите|не заполнен|required|fill (?:in |out )?|please select", re.I)
+
+
+def _field_key(name):
+    return re.sub(r"\[([^\]]*)\]", r".\1", str(name)).strip(".").casefold()
+
+
+def _field_schema(form, rejected=()):
+    result = {}
+    rejected_names = {_field_key(key) for key in rejected}
+    for index, field in enumerate(form["params"], 1):
+        name = field["name"]
+        if field.get("readonly"):
+            continue
+        options = [opt for opt in field.get("options", []) if str(opt["value"]).strip()]
+        mandatory = (field["required"] or _field_key(name) in rejected_names
+                     or field["label"].rstrip().endswith("*")
+                     or field["kind"] in {"select", "radio"} and bool(options)
+                     and not re.search(r"необязательн|не обязательн|optional", field["label"], re.I))
+        result[f"p{index}"] = dict(field, options=options, required=bool(mandatory))
+    return result
+
+
+def _option(field, raw):
+    text = str(raw).strip()
+    options = field["options"]
+    if isinstance(raw, bool) and field["kind"] == "checkbox" and len(options) == 1:
+        return options[0]["value"] if raw else ""
+    if not options or any(text == opt["value"] for opt in options):
+        return text
+    matches = [opt["value"] for opt in options if _normalize(opt["label"]) == _normalize(text)]
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError(f"{field['label']} ({field['name']}): выберите значение из options")
+
+
+def _resolve_fields(schema, params, previous=None):
+    from funpay_lot_forms import validate_field
+    if not isinstance(params, dict):
+        raise ValueError("params должен быть объектом с ключами p1, p2 и т. д.")
+    chosen = {}
+    missing = []
+    for key, field in schema.items():
+        name = field["name"]
+        label = f"{key} — {field['label']} ({name})"
+        raw = params.get(key, params.get(name, (previous or {}).get(name)))
+        if raw is None or raw == "" or raw == []:
+            raw = field.get("selected")
+        if field.get("multiple"):
+            values = raw if isinstance(raw, list) else [raw]
+            value = [_option(field, v) for v in values if v is not None and str(v).strip()]
+        else:
+            if isinstance(raw, list):
+                raw = raw[0] if len(raw) == 1 else None
+            value = _option(field, raw) if raw is not None else None
+        if isinstance(value, str) and value.casefold() in {"null", "none", "undefined"} and not field["options"]:
+            value = None
+        if not value and field["required"]:
+            if len(field["options"]) == 1 and field["kind"] in {"select", "radio"}:
+                value = field["options"][0]["value"]
+            else:
+                missing.append(label)
+                continue
+        if value == "" and field["kind"] in {"select", "radio"}:
+            value = None
+        try:
+            chosen[name] = validate_field(field, value)
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+    if missing:
+        raise ValueError("Не заполнены поля: " + ", ".join(missing))
+    return chosen
+
+
+_FIELD_TASK = """В params верни объект с ВСЕМИ ключами из fields (p1, p2 и т.д.).
+Для каждого поля определи значение по услуге, названию, описанию и разделу.
+Для списка, переключателя или флажка верни точное value варианта по смыслу label,
+для multiple — массив value, для числового поля — число по constraints, для текста — строку.
+Не оставляй пустой тип услуги, платформу и другие применимые характеристики.
+Если значение неизвестно, не выдумывай факты: используй подходящий вариант «Другое»
+или null для неприменимого поля. Не используй ID услуги вместо значения варианта."""
+
+
+async def _fill_fields(cfg, item, section, schema, previous, reason):
+    if not schema:
+        raise ValueError("FunPay не передал доступных дополнительных полей. " + reason[:150])
+    data = {"fields": schema, "service": item, "section": section, "correction": reason,
+            "previous": {k: previous.get(f["name"]) for k, f in schema.items()}}
+    result = await _prepare_request("ИИ, доп. поля", _ask, cfg,
+        "Исправь только параметры формы FunPay. " + _FIELD_TASK, data)
+    if result.get("skip"):
+        raise ValueError("ИИ не смог подобрать параметры услуги")
+    return _resolve_fields(schema, result.get("params", result), previous)
+
+
+async def _prepare(cfg, item, account_lock, correction=None, previous=None):
     from funpay_lot_forms import parse_lot_form, build_lot_payload
     nodes = _nodes(item["network"])
     if not nodes:
         return
     node = next(iter(nodes))
-    if len(nodes) > 1:
+    if previous:
+        node = previous["node_id"]
+        if node not in nodes:
+            raise ValueError("Раздел FunPay изменился")
+    elif len(nodes) > 1:
         selection = await _prepare_request("ИИ", _ask, cfg, 'Выбери ID подходящего раздела из nodes. Формат {"id":123}.',
                          {"nodes": nodes, "service": item})
         node = str(selection.get("id"))
@@ -1612,6 +1711,15 @@ async def _prepare(cfg, item, account_lock, correction=None):
     form = await asyncio.to_thread(parse_lot_form, response.content.decode("utf-8"), for_creation=True)
     if form["unsupported"] or not form["has_amount"]:
         raise ValueError("Форма FunPay без наличия или с неподдерживаемыми полями")
+    schema = _field_schema(form, getattr(correction, "errors", {}))
+    if previous and _EMPTY_FIELD.search(_failure(correction)):
+        chosen = await _fill_fields(cfg, item, nodes[node], schema, previous, _failure(correction))
+        chosen.update({name: previous[name] for name in form["controls"] if name in previous
+                       and (name in {"price", "amount"} or name.startswith(("fields[summary]", "fields[desc]")))})
+        payload = build_lot_payload(form, chosen)
+        if all(payload.get(f["name"]) == previous.get(f["name"]) for f in schema.values()):
+            raise ValueError("Доп. поля не изменились. " + _failure(correction))
+        return _publication_payload(payload, node)
     title_sample, desc_sample = _sample_parts(cfg["ai_sample"])
     layouts = {"title": _template(title_sample), "desc": _template(desc_sample)}
     # Preserve the sample's minimum/maximum rows, always using panel limits.
@@ -1636,11 +1744,11 @@ ru и en — копии структуры slots с теми же строков
 Не упоминай команды продавца. Передай в условиях требования к ссылке и доступности объекта.
 В описании укажи минимальный заказ из service.min и продажу за 1 шт. Сохрани все реальные гарантии,
 сроки и ограничения услуги. Не переноси факты, ссылки, контакты, цену и обещания из образца.
-Выбери категорию в params по name и value из fields. Если раздел не подходит, верни {"skip":true}."""
-    data = {"service": item, "section": nodes[node], "fields": form["params"],
+Если раздел не подходит, верни {"skip":true}.""" + _FIELD_TASK
+    data = {"service": item, "section": nodes[node], "fields": schema,
             "example": {"title": title_sample, "desc": desc_sample}, "slots": slots, "limits": limits}
     if correction:
-        data["correction"] = correction
+        data["correction"] = _failure(correction)
         task += " Исправь отмеченные FunPay поля. Для слишком длинного заголовка используй краткие формулировки в каждом блоке."
     answer = None
     for attempt in range(2):
@@ -1651,7 +1759,7 @@ ru и en — копии структуры slots с теми же строков
             if answer.get("skip"):
                 return
             params = answer.get("params", {})
-            chosen = {p["name"]: params[p["name"]] for p in form["params"] if p["name"] in params}
+            chosen = {}
             chosen.update(price=item["price"], amount=str(item["max"]))
             for lang in ("ru", "en"):
                 title = _render(layouts["title"], answer[lang]["title"])
@@ -1675,7 +1783,6 @@ ru и en — копии структуры slots с теми же строков
                     if len(value) > limits[key]:
                         raise ValueError(f"Сократи {key} до {limits[key]} символов с оформлением")
                     chosen[key] = value
-            payload = build_lot_payload(form, chosen)
             break
         except (ValueError, KeyError, TypeError) as exc:
             if attempt or correction or isinstance(exc.__cause__, requests.Timeout):
@@ -1683,6 +1790,18 @@ ru и en — копии структуры slots с теми же строков
             data["correction"] = "Исправь предыдущий ответ: " + str(exc)[:160] + ". Сохрани ключи slots, заполни обязательные поля строго из options."
             if answer is not None:
                 data["previous"] = answer
+    try:
+        extra = _resolve_fields(schema, params)
+    except ValueError as exc:
+        if _stop_bulk.is_set():
+            return
+        prior = {f["name"]: params.get(k, params.get(f["name"])) for k, f in schema.items()} if isinstance(params, dict) else {}
+        extra = await _fill_fields(cfg, item, nodes[node], schema, prior, str(exc))
+    chosen.update(extra)
+    return _publication_payload(build_lot_payload(form, chosen), node)
+
+
+def _publication_payload(payload, node):
     payload.update(node_id=node, offer_id="0", active="on")
     for key in ("auto_delivery", "secrets", "deactivate_after_sale"):
         payload.pop(key, None)
@@ -1713,11 +1832,24 @@ def _save_offer(payload):
                     payload[key] = " ".join(lines)
 
 
-async def _bind_publication(record, lots):
+async def _bind_publication(record, lots, *, check_details=False):
     marker = record["marker"]
     if marker.startswith("{"):
         expected = _titles(record)
         matches = [lot for lot in lots if _normalize(lot.description) in expected]
+        if not matches and check_details:
+            candidates = []
+            for lot in lots:
+                short = _normalize(lot.description).rstrip(".… ")
+                if not short or (len(short) >= 12 and any(
+                        title.startswith(short) or title in short for title in expected)):
+                    candidates.append(lot)
+            # Never bind by prefix alone, or inspect a whole unrelated inventory.
+            if 0 < len(candidates) <= 5:
+                for lot in candidates:
+                    fields = await asyncio.to_thread(_cardinal.account.get_lot_fields, int(lot.id))
+                    if {_normalize(fields.title_ru), _normalize(fields.title_en)} == expected:
+                        matches.append(lot)
     else:
         matches = [lot for lot in lots if marker in (lot.description or "")]
     if len(matches) == 1:
@@ -1733,7 +1865,7 @@ async def _bind_publication(record, lots):
             )
             DELETE FROM autosmm_publications p USING added a
             WHERE p.telegram_id=a.telegram_id AND p.service_id=a.service_id RETURNING p.marker
-        """, _telegram_id(), record["service_id"], record["marker"], str(lot.id), lot.description.strip())
+        """, _telegram_id(), record["service_id"], record["marker"], str(lot.id), json.loads(marker)["ru"] if marker.startswith("{") else lot.description.strip())
         return bool(row)
     return False
 
@@ -1826,7 +1958,7 @@ def _correctable(exc):
     detail = _failure(exc)
     if re.search(r"строк|строч|lines?\b|перенос|цена|price|лимит лотов|слишком часто", detail, re.I):
         return False
-    return bool(re.search(r"summary|fields\[desc\]|описани|заголов|символ|characters?|выберите|обязательное поле", detail, re.I))
+    return bool(_EMPTY_FIELD.search(detail) or re.search(r"summary|fields\[desc\]|описани|заголов|символ|characters?|выберите|обязательное поле", detail, re.I))
 
 
 async def _publish_all(chat, cfg, items):
@@ -1876,7 +2008,7 @@ async def _publish_all(chat, cfg, items):
                     reason = _failure(rejected)
                     _progress = live(f"#{sid} · исправляю поля после отказа · {reason}")
                     stage = "исправление формы"
-                    payload = await _prepare(cfg, item, lock, reason)
+                    payload = await _prepare(cfg, item, lock, rejected, payload)
                     if not payload:
                         raise
                     status = await _publish_one(item, payload, None, known, cache, lock, unresolved)
@@ -1914,7 +2046,7 @@ async def _publish_all(chat, cfg, items):
                     if record["node_id"] != node:
                         continue
                     try:
-                        if await _bind_publication(record, lots):
+                        if await _bind_publication(record, lots, check_details=True):
                             counts["привязано"] += 1
                             counts["на сверке"] -= 1
                             del unresolved[sid]

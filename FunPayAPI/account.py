@@ -1879,8 +1879,8 @@ class Account:
         errors_dict = {}
         if (errors := json_response.get("errors")) or json_response.get("error"):
             if errors:
-                for k, v in errors:
-                    errors_dict.update({k: v})
+                for k, v in (errors.items() if isinstance(errors, dict) else errors):
+                    errors_dict[k] = v
 
             raise exceptions.LotSavingError(response, json_response.get("error"), id_, errors_dict)
 
