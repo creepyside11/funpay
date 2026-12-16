@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -738,20 +738,31 @@ def _on_setting_message(message: Any) -> None:
 
 
 def _match_rule(description: str, rules: list[Any]) -> Any | None:
-    haystack = description.casefold()
+    haystack = _normalize(description)
     marker = re.search(r"\[smm-[0-9a-f]{10}\]", haystack)
     if marker:
         return next((r for r in rules if r["enabled"] and r.get("marker") == marker[0]), None)
-    enabled = [rule for rule in rules if rule["enabled"]]
-    enabled.sort(key=lambda rule: len(str(rule["lot_title"])), reverse=True)
-    return next(
-        (
-            rule
-            for rule in enabled
-            if str(rule["lot_title"]).strip().casefold() in haystack
-        ),
-        None,
-    )
+    matches = [(len(title), rule) for rule in rules for title in _titles(rule)
+               if title and title in haystack]
+    if not matches:
+        return None
+    longest = max(length for length, _ in matches)
+    winners = {id(rule): rule for length, rule in matches if length == longest}
+    winner = next(iter(winners.values()))
+    return winner if len(winners) == 1 and winner["enabled"] else None
+
+
+def _normalize(text):
+    return " ".join(str(text or "").casefold().split())
+
+
+def _titles(rule):
+    marker = rule.get("marker") or ""
+    if marker.startswith("{"):
+        values = json.loads(marker).values()
+    else:
+        values = [rule["lot_title"]]
+    return {_normalize(value) for value in values}
 
 
 async def _insert_job(order: dict[str, Any], rule: Any) -> Any | None:
@@ -1513,7 +1524,54 @@ def _ask(cfg, task, data):
     return result
 
 
-def _prepare(cfg, item, marker):
+_TAG = re.compile(r"[\[(]?\s*\bsmm-[\da-f]{5,}\b\s*[\])]?", re.I)
+# Keep layout in Python. Only editable fragments go to the model.
+_DECOR = re.compile(
+    r"(\n|[ \t]{2,}|[1-9]\ufe0f?\u20e3|[\[\]「」『』▏▎▍▌▋▊▉█|┃│║•◆◇►➤★☆✦✧→«»【】<>《》]+|[-=_─━—]{2,}|"
+    r"[\u2300-\u23ff\u2500-\u27ff\U0001f000-\U0001faff\ufe0f\u200d]+)"
+)
+
+
+def _sample_parts(sample):
+    title, _, desc = sample.replace("\r\n", "\n").partition("\n")
+    # Older samples could lose <br> boundaries. Recover the decorated sections
+    # without replacing the seller's text or inventing conditions.
+    if "【" in desc and "「" in desc:
+        desc = re.sub(r"(?<!\n)(?=【|「|[1-9]\ufe0f?\u20e3|#!статус)", "\n", desc)
+        desc = re.sub(r"(?im)^[^\n]*команд[аы] покупателю[^\n]*\n?", "", desc)
+        desc = re.sub(r"(?im)^[ \t]*#!статус[^\n]*\n?", "", desc)
+        desc = re.sub(r"(?<!\n)\n(?=【|「[▸►▶⏳]|1\ufe0f?\u20e3)", "\n\n", desc)
+    desc = re.sub(r"\n{3,}", "\n\n", desc.strip())
+    return title.strip(), desc
+
+
+def _template(text):
+    parts = _DECOR.split(_TAG.sub("", text.replace("\r\n", "\n")))
+    slots = {}
+    for i, part in enumerate(parts):
+        if i % 2 == 0 and any(c.isalnum() for c in part):
+            slots[str(i)] = part.strip()
+    if not slots:
+        raise ValueError("Нет текста в образце")
+    return parts, slots
+
+
+def _render(layout, values):
+    parts, slots = layout
+    output = parts.copy()
+    if not isinstance(values, dict) or set(values) != set(slots):
+        raise ValueError("ИИ изменил структуру шаблона")
+    for key, example in slots.items():
+        value = values[key]
+        if not isinstance(value, str) or not value.strip() or "\n" in value or _TAG.search(value):
+            raise ValueError("Некорректный фрагмент")
+        if example.isupper():
+            value = value.upper()
+        output[int(key)] = parts[int(key)].replace(example, value.strip(), 1)
+    return "".join(output).strip()
+
+
+def _prepare(cfg, item):
     from funpay_lot_forms import parse_lot_form, build_lot_payload
     nodes = _nodes(item["network"])
     if not nodes:
@@ -1530,34 +1588,68 @@ def _prepare(cfg, item, marker):
     form = parse_lot_form(response.content.decode("utf-8"), for_creation=True)
     if form["unsupported"] or not form["has_amount"]:
         raise ValueError("Форма")
-    answer = _ask(cfg, """Создай лот FunPay для указанной услуги. Пример определяет только стиль названия и описания.
-Не копируй из примера условия, ссылки и контакты. Сохрани все гарантии, сроки, ограничения и условия
-рефилла из услуги. Ничего не придумывай. Не добавляй цену, минимум и единицы продажи, их добавит бот.
-Выбери категорию услуги в параметрах формы, заполни применимые поля по name, используя value из options.
-Верни {"ru":{"title":"до 70 знаков","desc":"до 8 строк"},"en":{"title":"...","desc":"..."},"params":{}}
-на русском и английском. Если услуга не соответствует разделу, верни {"skip":true}.""",
-                  {"service": item, "section": nodes[node], "fields": form["params"], "example": cfg["ai_sample"]})
-    if answer.get("skip"):
-        return
-    params = answer.get("params", {})
-    chosen = {p["name"]: params[p["name"]] for p in form["params"] if p["name"] in params}
-    chosen.update(price=item["price"], amount=str(item["max"]))
-    for lang, prefix in (("ru", "Цена за 1 шт. Минимальный заказ"), ("en", "Price per unit. Minimum order")):
-        title = " ".join(answer[lang]["title"].split())
-        desc = answer[lang]["desc"].strip()
-        if not title or not desc or _BLOCK.search(title+" "+desc) or (lang == "en" and re.search("[а-яё]", title+desc, re.I)):
-            raise ValueError("Текст ИИ")
-        for field, head, body, default in (
-            ("summary", marker+" ", title, 100),
-            ("desc", f"{prefix}: {item['min']}.\n", desc, 3000),
-        ):
-            key = f"fields[{field}][{lang}]"
-            limit = int(form["controls"][key]["constraints"].get("maxlength", default))
-            if limit <= len(head):
-                raise ValueError("Лимит текста")
-            if field == "desc" and len(head+body) > limit:
-                raise ValueError("Описание длиннее допустимого, условия могут потеряться")
-            chosen[key] = head+body[:limit-len(head)]
+    title_sample, desc_sample = _sample_parts(cfg["ai_sample"])
+    layouts = {"title": _template(title_sample), "desc": _template(desc_sample)}
+    # Preserve the sample's minimum/maximum rows, always using panel limits.
+    limit_rows = {}
+    for key, fragment in layouts["desc"][1].items():
+        match = re.match(r"^(мин|макс)\.?\s*заказ\s*:", fragment, re.I)
+        if match:
+            limit_rows[key] = "min" if match[1].lower() == "мин" else "max"
+    slots = {key: layout[1].copy() for key, layout in layouts.items()}
+    for key, field in limit_rows.items():
+        slots["desc"][key] = re.sub(r"\d[\d ]*", str(item[field])+" ", slots["desc"][key], count=1)
+    limits = {name: int(meta["constraints"].get("maxlength", 100 if "summary" in name else 3000))
+              for name, meta in form["controls"].items() if name.startswith(("fields[summary]", "fields[desc]"))}
+    task = """Адаптируй шаблон FunPay под услугу. Верни JSON с ключами ru, en, params.
+ru и en — копии структуры slots с теми же строковыми ключами, замени только значения.
+Каждый фрагмент должен выполнять ту же роль в строке. Сохрани стиль, язык ru/en, порядок,
+длину, регистр и тон образца. Не добавляй переносы, эмодзи и разделители, они уже в шаблоне.
+В заголовке повтори схему образца. В блоке платформы укажи service.network, затем вид услуги
+с отличительной особенностью, в скобках кратко реальную гарантию. Не пиши ID, коды и команды.
+Учитывай limits с оформлением. Сохрани заголовки разделов, подписи, нумерацию и стиль обращения.
+Гарантия и срок запуска только из service, если неизвестны, так и укажи. Рефилл не равен отсутствию списаний.
+Не упоминай команды продавца. Передай в условиях требования к ссылке и доступности объекта.
+В описании укажи минимальный заказ из service.min и продажу за 1 шт. Сохрани все реальные гарантии,
+сроки и ограничения услуги. Не переноси факты, ссылки, контакты, цену и обещания из образца.
+Выбери категорию в params по name и value из fields. Если раздел не подходит, верни {"skip":true}."""
+    data = {"service": item, "section": nodes[node], "fields": form["params"],
+            "example": {"title": title_sample, "desc": desc_sample}, "slots": slots, "limits": limits}
+    for attempt in range(2):
+        try:
+            answer = _ask(cfg, task, data)
+            if answer.get("skip"):
+                return
+            params = answer.get("params", {})
+            chosen = {p["name"]: params[p["name"]] for p in form["params"] if p["name"] in params}
+            chosen.update(price=item["price"], amount=str(item["max"]))
+            for lang in ("ru", "en"):
+                title = _render(layouts["title"], answer[lang]["title"])
+                values = answer[lang]["desc"]
+                if not isinstance(values, dict):
+                    raise ValueError("desc должен быть объектом с ключами из slots")
+                for key, field in limit_rows.items():
+                    label = {"min": ("Мин. заказ", "Minimum order"), "max": ("Макс. заказ", "Maximum order")}[field]
+                    number = f"{item[field]:,}".replace(",", " ")
+                    values[key] = f"{label[0]}: {number} шт." if lang == "ru" else f"{label[1]}: {number} units"
+                desc = _render(layouts["desc"], values)
+                if "#!статус" in desc.casefold() or _TAG.search(title + " " + desc):
+                    raise ValueError("Служебная метка или команда")
+                if _BLOCK.search(title+" "+desc) or (lang == "en" and re.search("[а-яё]", title+desc, re.I)):
+                    raise ValueError("Язык или текст услуги")
+                minimum = item["min"]
+                if "min" not in limit_rows.values() and not re.search(rf"(?:мин(?:им\w*|\.)?|от\b|min\w*|from\b)[^\d\n]{{0,35}}{minimum}(?!\d)", desc, re.I):
+                    desc += f"\nМин. заказ — {minimum} шт." if lang == "ru" else f"\nMinimum order — {minimum} units."
+                for field, value in (("summary", title), ("desc", desc)):
+                    key = f"fields[{field}][{lang}]"
+                    if len(value) > limits[key]:
+                        raise ValueError(f"Сократи {key} до {limits[key]} символов с оформлением")
+                    chosen[key] = value
+            break
+        except (ValueError, KeyError, TypeError) as exc:
+            if attempt:
+                raise
+            data["correction"] = str(exc)[:160]
     payload = build_lot_payload(form, chosen)
     payload.update(node_id=node, offer_id="0", active="on")
     for key in ("auto_delivery", "secrets", "deactivate_after_sale"):
@@ -1568,7 +1660,7 @@ def _prepare(cfg, item, marker):
 def _save_offer(payload):
     from FunPayAPI.types import LotFields
     from FunPayAPI.common.exceptions import LotSavingError
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             fields = LotFields(0, payload.copy())
             fields.price = Decimal(payload["price"])
@@ -1576,21 +1668,29 @@ def _save_offer(payload):
             return
         except LotSavingError as exc:
             detail = f"{exc.error_message} {exc.errors}"
-            if attempt == 2 or not re.search(r"строк|строч|lines?|перенос", detail, re.I):
+            if attempt == 3 or not re.search(r"строк|строч|lines?|перенос", detail, re.I):
                 raise
             for lang in ("ru", "en"):
                 key = f"fields[desc][{lang}]"
                 lines = [line.strip() for line in payload[key].splitlines() if line.strip()]
-                payload[key] = " ".join(lines) if attempt else "\n".join(
-                    " ".join(lines[i:i+3]) for i in range(0, len(lines), 3)
-                )
+                if attempt == 0:
+                    payload[key] = "\n".join(lines)
+                elif attempt == 1:
+                    payload[key] = "\n".join(" ".join(lines[i:i+2]) for i in range(0, len(lines), 2))
+                else:
+                    payload[key] = " ".join(lines)
 
 
 async def _bind_publication(record):
     for delay in (1, 3, 6):
         await asyncio.sleep(delay)
         lots = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots, record["node_id"], locale="ru")
-        matches = [lot for lot in lots if record["marker"] in (lot.description or "")]
+        marker = record["marker"]
+        if marker.startswith("{"):
+            expected = _normalize(json.loads(marker)["ru"])
+            matches = [lot for lot in lots if _normalize(lot.description) == expected]
+        else:
+            matches = [lot for lot in lots if marker in (lot.description or "")]
         if len(matches) == 1:
             lot = matches[0]
             row = await _db().fetchrow("""
@@ -1617,10 +1717,19 @@ async def _publish_one(cfg, item):
         "SELECT * FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2", uid, sid)
     recovering = bool(pending)
     if not pending:
-        marker = "[smm-"+secrets.token_hex(5)+"]"
-        payload = await asyncio.to_thread(_prepare, cfg, item, marker)
+        payload = await asyncio.to_thread(_prepare, cfg, item)
         if not payload or _stop_bulk.is_set():
             return "пропуск"
+        titles = {lang: payload[f"fields[summary][{lang}]"] for lang in ("ru", "en")}
+        names = {_normalize(t) for t in titles.values()}
+        lots = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots, int(payload["node_id"]), locale="ru")
+        if any(_normalize(lot.description) in names for lot in lots):
+            return "пропуск"
+        if any(names & _titles(rule) for rule in await _rules()):
+            return "пропуск"
+        if _stop_bulk.is_set():
+            return "пропуск"
+        marker = json.dumps(titles, ensure_ascii=False)
         pending = await db.fetchrow("""
             INSERT INTO autosmm_publications
                 (telegram_id, service_id, node_id, marker, min_units, max_units, refill)

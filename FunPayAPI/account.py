@@ -609,7 +609,12 @@ class Account:
                 if param_name.text in ("Краткое описание", "Короткий опис", "Short description"):
                     short_description = param_item.find("div").text
                 elif param_name.text in ("Подробное описание", "Докладний опис", "Detailed description"):
-                    detailed_description = param_item.find("div").text
+                    body = param_item.find("div")
+                    for br in body.find_all("br"):
+                        # FunPay may include a literal newline immediately after <br>.
+                        sibling = br.next_sibling
+                        br.replace_with("" if isinstance(sibling, str) and sibling.startswith(("\n", "\r")) else "\n")
+                    detailed_description = body.get_text()
                 elif param_name in ("Картинки", "Зображення", "Images"):
                     photos = param_item.find_all("a", class_="attachments-thumb")
                     if photos:
