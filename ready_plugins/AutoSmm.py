@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -753,7 +753,7 @@ def _match_rule(description: str, rules: list[Any]) -> Any | None:
 
 
 def _normalize(text):
-    return " ".join(str(text or "").casefold().split())
+    return " ".join(str(text or "").casefold().replace("\ufe0f", "").replace("\u200b", "").split())
 
 
 def _titles(rule):
@@ -1360,6 +1360,10 @@ _progress = "Ещё не запускалось"
 
 
 def _bulk_menu(chat):
+    if _bulk_lock.locked():
+        _bot().send_message(chat, "<b>Публикация AutoSmm</b>\n"+html.escape(_progress),
+                            reply_markup=_markup([("Обновить статус", "asm:bulk:menu"), ("Стоп", "asm:bulk:stop")]))
+        return
     cfg = _sync(_settings())
     rows = []
     for key, (label, _) in _AI_FIELDS.items():
@@ -1453,7 +1457,7 @@ def _bulk_callback(chat, action):
     global _pending_input, _progress
     _pending_input = None
     if _bulk_lock.locked() and action not in {"menu", "stop"}:
-        raise ValueError("Сначала остановите текущую публикацию.")
+        return _bulk_menu(chat)
     if action in _AI_FIELDS:
         _prompt(chat, action, _AI_FIELDS[action][1])
     elif action == "stop":
@@ -1571,23 +1575,26 @@ def _render(layout, values):
     return "".join(output).strip()
 
 
-def _prepare(cfg, item):
+async def _prepare(cfg, item, account_lock):
     from funpay_lot_forms import parse_lot_form, build_lot_payload
     nodes = _nodes(item["network"])
     if not nodes:
         return
     node = next(iter(nodes))
     if len(nodes) > 1:
-        selection = _ask(cfg, 'Выбери ID подходящего раздела из nodes. Формат {"id":123}.',
+        selection = await asyncio.to_thread(_ask, cfg, 'Выбери ID подходящего раздела из nodes. Формат {"id":123}.',
                          {"nodes": nodes, "service": item})
         node = str(selection.get("id"))
         if selection.get("skip") or node not in nodes:
             return
     account = _cardinal.account
-    response = account.method("get", f"lots/offerEdit?node={node}", {}, {}, raise_not_200=True)
-    form = parse_lot_form(response.content.decode("utf-8"), for_creation=True)
+    async with account_lock:
+        if _stop_bulk.is_set():
+            return
+        response = await asyncio.to_thread(account.method, "get", f"lots/offerEdit?node={node}", {}, {}, raise_not_200=True)
+    form = await asyncio.to_thread(parse_lot_form, response.content.decode("utf-8"), for_creation=True)
     if form["unsupported"] or not form["has_amount"]:
-        raise ValueError("Форма")
+        raise ValueError("Форма FunPay без наличия или с неподдерживаемыми полями")
     title_sample, desc_sample = _sample_parts(cfg["ai_sample"])
     layouts = {"title": _template(title_sample), "desc": _template(desc_sample)}
     # Preserve the sample's minimum/maximum rows, always using panel limits.
@@ -1615,9 +1622,12 @@ ru и en — копии структуры slots с теми же строков
 Выбери категорию в params по name и value из fields. Если раздел не подходит, верни {"skip":true}."""
     data = {"service": item, "section": nodes[node], "fields": form["params"],
             "example": {"title": title_sample, "desc": desc_sample}, "slots": slots, "limits": limits}
+    answer = None
     for attempt in range(2):
         try:
-            answer = _ask(cfg, task, data)
+            if _stop_bulk.is_set():
+                return
+            answer = await asyncio.to_thread(_ask, cfg, task, data)
             if answer.get("skip"):
                 return
             params = answer.get("params", {})
@@ -1645,12 +1655,14 @@ ru и en — копии структуры slots с теми же строков
                     if len(value) > limits[key]:
                         raise ValueError(f"Сократи {key} до {limits[key]} символов с оформлением")
                     chosen[key] = value
+            payload = build_lot_payload(form, chosen)
             break
         except (ValueError, KeyError, TypeError) as exc:
             if attempt:
                 raise
-            data["correction"] = str(exc)[:160]
-    payload = build_lot_payload(form, chosen)
+            data["correction"] = "Исправь предыдущий ответ: " + str(exc)[:160] + ". Сохрани ключи slots, заполни обязательные поля строго из options."
+            if answer is not None:
+                data["previous"] = answer
     payload.update(node_id=node, offer_id="0", active="on")
     for key in ("auto_delivery", "secrets", "deactivate_after_sale"):
         payload.pop(key, None)
@@ -1681,52 +1693,72 @@ def _save_offer(payload):
                     payload[key] = " ".join(lines)
 
 
-async def _bind_publication(record):
-    for delay in (1, 3, 6):
-        await asyncio.sleep(delay)
-        lots = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots, record["node_id"], locale="ru")
-        marker = record["marker"]
-        if marker.startswith("{"):
-            expected = _normalize(json.loads(marker)["ru"])
-            matches = [lot for lot in lots if _normalize(lot.description) == expected]
-        else:
-            matches = [lot for lot in lots if marker in (lot.description or "")]
-        if len(matches) == 1:
-            lot = matches[0]
-            row = await _db().fetchrow("""
-                WITH added AS (
-                    INSERT INTO autosmm_lot_rules
-                        (telegram_id, lot_id, lot_title, service_id, quantity_per_unit,
-                         min_units, max_units, refill_enabled, marker)
-                    SELECT telegram_id, $4, $5, service_id, 1, min_units, max_units, refill, marker
-                    FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2 AND marker=$3
-                    ON CONFLICT DO NOTHING RETURNING telegram_id, service_id
-                )
-                DELETE FROM autosmm_publications p USING added a
-                WHERE p.telegram_id=a.telegram_id AND p.service_id=a.service_id RETURNING p.marker
-            """, _telegram_id(), record["service_id"], record["marker"], str(lot.id), lot.description.strip())
-            return bool(row)
+async def _bind_publication(record, lots):
+    marker = record["marker"]
+    if marker.startswith("{"):
+        expected = _titles(record)
+        matches = [lot for lot in lots if _normalize(lot.description) in expected]
+    else:
+        matches = [lot for lot in lots if marker in (lot.description or "")]
+    if len(matches) == 1:
+        lot = matches[0]
+        row = await _db().fetchrow("""
+            WITH added AS (
+                INSERT INTO autosmm_lot_rules
+                    (telegram_id, lot_id, lot_title, service_id, quantity_per_unit,
+                     min_units, max_units, refill_enabled, marker)
+                SELECT telegram_id, $4, $5, service_id, 1, min_units, max_units, refill, marker
+                FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2 AND marker=$3
+                ON CONFLICT DO NOTHING RETURNING telegram_id, service_id
+            )
+            DELETE FROM autosmm_publications p USING added a
+            WHERE p.telegram_id=a.telegram_id AND p.service_id=a.service_id RETURNING p.marker
+        """, _telegram_id(), record["service_id"], record["marker"], str(lot.id), lot.description.strip())
+        return bool(row)
     return False
 
 
-async def _publish_one(cfg, item):
+def _failure(exc):
+    from FunPayAPI.common.exceptions import LotSavingError
+    if isinstance(exc, LotSavingError):
+        detail = " ".join(str(v) for v in exc.errors.values()) or exc.error_message
+        return "FunPay: " + " ".join(str(detail or "отказ в публикации").split())[:130]
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code:
+        return f"HTTP {code}"
+    if isinstance(exc, requests.Timeout):
+        return "истекло время ожидания ответа"
+    if isinstance(exc, json.JSONDecodeError):
+        return "не удалось прочитать JSON"
+    if isinstance(exc, KeyError):
+        return f"нет поля {str(exc)[:65]}"
+    if isinstance(exc, ValueError) and not isinstance(exc, requests.RequestException):
+        return str(exc)[:130]
+    return type(exc).__name__
+
+
+async def _inventory(node, cache, lock, refresh=False):
+    if refresh or node not in cache:
+        async with lock:
+            cache[node] = await asyncio.to_thread(
+                _cardinal.account.get_my_subcategory_lots, node, locale="ru")
+    return cache[node]
+
+
+async def _publish_one(item, payload, pending, known, cache, lock, unresolved):
     from FunPayAPI.common.exceptions import LotSavingError
     uid, sid = _telegram_id(), item["service"]
     db = _db()
-    pending = await db.fetchrow(
-        "SELECT * FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2", uid, sid)
-    recovering = bool(pending)
+    detail = "лот пока не найден по названию"
     if not pending:
-        payload = await asyncio.to_thread(_prepare, cfg, item)
         if not payload or _stop_bulk.is_set():
             return "пропуск"
         titles = {lang: payload[f"fields[summary][{lang}]"] for lang in ("ru", "en")}
         names = {_normalize(t) for t in titles.values()}
-        lots = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots, int(payload["node_id"]), locale="ru")
-        if any(_normalize(lot.description) in names for lot in lots):
-            return "пропуск"
-        if any(names & _titles(rule) for rule in await _rules()):
-            return "пропуск"
+        node = int(payload["node_id"])
+        lots = await _inventory(node, cache, lock)
+        if names & known or any(_normalize(lot.description) in names for lot in lots):
+            return "дубликаты"
         if _stop_bulk.is_set():
             return "пропуск"
         marker = json.dumps(titles, ensure_ascii=False)
@@ -1740,57 +1772,113 @@ async def _publish_one(cfg, item):
             str(item.get("refill")).lower() in {"true", "1", "yes"})
         if not pending:
             return "пропуск"
+        known.update(names)
         try:
-            await asyncio.to_thread(_save_offer, payload)
+            async with lock:
+                await asyncio.to_thread(_save_offer, payload)
         except LotSavingError:
             await db.execute("DELETE FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2 AND marker=$3",
                              uid, sid, marker)
+            known.difference_update(names)
             raise
-        except Exception:
-            # Unknown POST outcome: reconcile by marker, never repeat a blind POST.
-            pass
+        except Exception as exc:
+            detail = "нет подтверждения сохранения: "+_failure(exc)
+        cache.pop(node, None)
     try:
-        if await _bind_publication(pending):
+        lots = await _inventory(pending["node_id"], cache, lock)
+        if await _bind_publication(pending, lots):
             return "привязано"
-    except Exception:
-        logger.warning("AutoSmm: не подтверждена привязка услуги %s", sid)
-    return "не найдено" if recovering else "проверить"
+    except Exception as exc:
+        detail = "привязка: "+_failure(exc)
+    # A missing POST response must never trigger another offerSave.
+    unresolved[sid] = (pending, detail)
+    return "на сверке"
 
 
 async def _publish_all(chat, cfg, items):
     global _progress
-    counts = dict.fromkeys(("привязано", "пропуск", "ошибки", "проверить", "не найдено"), 0)
-    issues = []
+    counts = dict.fromkeys(("привязано", "дубликаты", "пропуск", "ошибки", "на сверке"), 0)
+    issues, tasks, unresolved, cache = [], {}, {}, {}
+    lock = asyncio.Lock()
+    done = 0
+
+    def summary():
+        return f"{done}/{len(items)} · "+", ".join(f"{k} {v}" for k, v in counts.items() if v)
+
     try:
-        for index, item in enumerate(items, 1):
+        rules = await _rules()
+        known = {title for rule in rules for title in _titles(rule)}
+        pending = {r["service_id"]: r for r in await _db().fetch(
+            "SELECT * FROM autosmm_publications WHERE telegram_id=$1", _telegram_id())}
+        for row in pending.values():
+            if row["marker"].startswith("{"):
+                known.update(_titles(row))
+        for index, item in enumerate(items):
             if _stop_bulk.is_set():
                 break
-            reason = ""
+            # At most two AI requests in flight. All account writes stay ordered.
+            for upcoming in items[index:index+2]:
+                sid = upcoming["service"]
+                if sid not in tasks and sid not in pending:
+                    tasks[sid] = asyncio.create_task(_prepare(cfg, upcoming, lock))
+            sid = item["service"]
+            stage = "подготовка"
+            _progress = summary()+f"\n#{sid} · подготовка текста и формы"
             try:
-                status = await _publish_one(cfg, item)
-                if status in {"проверить", "не найдено"}:
-                    issues.append(f"#{item['service']} · проверьте лот, повторный запуск ищет привязку")
+                payload = await tasks.pop(sid) if sid in tasks else None
+                if _stop_bulk.is_set():
+                    break
+                stage = "публикация"
+                _progress = summary()+f"\n#{sid} · публикация и привязка"
+                status = await _publish_one(item, payload, pending.get(sid), known, cache, lock, unresolved)
             except Exception as exc:
                 status = "ошибки"
-                reason = type(exc).__name__
-                if isinstance(exc, requests.HTTPError) and exc.response is not None:
-                    reason += f" {exc.response.status_code}"
-                issues.append(f"#{item['service']} · {reason}")
+                reason = _failure(exc)
+                issues.append(f"#{sid} · {stage} · {reason}")
+                logger.warning("AutoSmm #%s %s: %s", sid, stage, type(exc).__name__)
+                if getattr(getattr(exc, "response", None), "status_code", None) in (401, 403, 429):
+                    _stop_bulk.set()
             counts[status] += 1
-            _progress = f"{index}/{len(items)} · "+", ".join(f"{k} {v}" for k, v in counts.items())
-            if status == "проверить" or (status == "ошибки" and reason in {"HTTPError 401", "HTTPError 403", "HTTPError 429"}):
+            done += 1
+            # Bound exposure if FunPay is accepting offers but inventory is down.
+            if len(unresolved.keys() - pending.keys()) >= 3:
                 _stop_bulk.set()
+                issues.append("Не подтверждены три привязки. Новые публикации приостановлены.")
                 break
-            if index < len(items):
-                await asyncio.sleep(2)
-        _progress = ("Остановлено" if _stop_bulk.is_set() or counts["проверить"] else "Готово")+" · "+_progress
+        if unresolved:
+            _progress = summary()+"\nСверяю созданные лоты с FunPay"
+            await asyncio.sleep(1)
+            for node in {r["node_id"] for r, _ in unresolved.values()}:
+                try:
+                    lots = await _inventory(node, cache, lock, refresh=True)
+                except Exception as exc:
+                    issues.append("Список лотов: "+_failure(exc))
+                    continue
+                for sid, (record, detail) in list(unresolved.items()):
+                    if record["node_id"] != node:
+                        continue
+                    try:
+                        if await _bind_publication(record, lots):
+                            counts["привязано"] += 1
+                            counts["на сверке"] -= 1
+                            del unresolved[sid]
+                    except Exception as exc:
+                        unresolved[sid] = (record, _failure(exc))
+            if unresolved:
+                issues.extend(f"#{sid} · {reason}" for sid, (_, reason) in unresolved.items())
+                issues.append("Повторный запуск ищет эти лоты без повторной публикации.")
+        _progress = ("Остановлено" if _stop_bulk.is_set() else "Готово")+" · "+summary()
         if issues:
             _progress += "\n"+"\n".join(issues[-10:])
-        await asyncio.to_thread(_bot().send_message, chat, html.escape(_progress),
-                                reply_markup=_markup([("К настройкам", "asm:bulk:menu")]))
+    except Exception as exc:
+        _progress = "Очередь остановлена · "+summary()+"\n"+_failure(exc)
     finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
         _bulk_lock.release()
-
+    await asyncio.to_thread(_bot().send_message, chat, html.escape(_progress),
+                            reply_markup=_markup([("К настройкам", "asm:bulk:menu")]))
 
 
 BIND_TO_PRE_INIT = [pre_init]
