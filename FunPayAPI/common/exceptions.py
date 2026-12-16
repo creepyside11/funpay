@@ -1,6 +1,8 @@
 """
 В данном модуле описаны все кастомные исключения, используемые в пакете FunPayAPI.
 """
+import re
+
 import requests
 from .. import types
 
@@ -30,25 +32,45 @@ class RequestFailedError(Exception):
         self.response = response
         self.status_code = response.status_code
         self.url = response.request.url
-        self.request_headers = response.request.headers
-        if "cookie" in self.request_headers:
-            self.request_headers["cookie"] = "HIDDEN"
+        self.request_headers = dict(response.request.headers)
+        self.request_headers = {
+            key: ("HIDDEN" if key.lower() in {"cookie", "authorization", "proxy-authorization"} else value)
+            for key, value in self.request_headers.items()
+        }
         self.request_body = response.request.body
         self.log_response = False
+
+    @staticmethod
+    def _safe_debug_text(value, limit: int) -> str:
+        if value is None:
+            return "(пусто)"
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        value = str(value)
+        value = re.sub(
+            r"(?i)(golden_key|csrf_token|phpsessid|authorization|cookie)=([^&\\s]+)",
+            r"\\1=HIDDEN",
+            value,
+        )
+        if len(value) > limit:
+            value = value[:limit] + f"... [обрезано, всего {len(value)} символов]"
+        return value
 
     def short_str(self):
         return f"Ошибка запроса к {self.url}. (Статус-код: {self.status_code})"
 
     def __str__(self):
-        msg = f"Ошибка запроса к {self.url} .\n" \
-              f"Метод: {self.response.request.method} .\n" \
-              f"Статус-код ответа: {self.status_code} .\n" \
-              f"Заголовки запроса: {self.request_headers} .\n" \
-              f"Тело запроса: {self.request_body} .\n" \
-              f"Текст ответа: {self.response.text}"
-        if self.log_response:
-            msg += f"\n{self.response.content.decode()}"
-        return msg
+        # Put the server response first: Telegram may truncate long exception messages.
+        response_text = self._safe_debug_text(self.response.text, 2200)
+        request_body = self._safe_debug_text(self.request_body, 700)
+        return (
+            f"Ошибка запроса к {self.url}.\\n"
+            f"Метод: {self.response.request.method}.\\n"
+            f"Статус-код ответа: {self.status_code}.\\n"
+            f"Ответ FunPay: {response_text}\\n"
+            f"Заголовки запроса: {self.request_headers}\\n"
+            f"Тело запроса (фрагмент): {request_body}"
+        )
 
 
 class UnauthorizedError(RequestFailedError):
