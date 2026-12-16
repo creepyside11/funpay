@@ -4751,7 +4751,7 @@ def main_keyboard(
         switch,
         account_switch,
         [("👤 Подробный профиль", "profile"), ("💰 Баланс", "balance")],
-        [("➕ Выставить лот", "fp_lot_create", "primary"), ("⚙️ Настройки AI", "fp_lot_ai_settings")],
+        [("➕ Выставить лот", "fp_lot_create", "primary")],
         [("📤 Автовыдача", "delivery", "success"), ("🤖 Автоответчик", "autoreply")],
         [("🔔 Уведомления", "notifications"), ("💬 Последние чаты", "chats")],
         [("📦 Незавершённые заказы", "pending_orders", "primary"), ("🆙 Автоподнятие", "auto_raise")],
@@ -6503,13 +6503,8 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
 
     def parse_funpay_lot_edit_form(html_str: str) -> dict:
         soup = BeautifulSoup(html_str, "lxml")
-        form = soup.find("form", class_="form-offer-editor") or soup.find("div", class_="lot-fields")
-        has_amount = True
-        if soup.find("input", {"name": "amount"}):
-            has_amount = True
-        elif soup.find("div", class_="lot-fields") and not soup.find("input", {"name": "amount"}):
-            has_amount = False
-
+        form = soup.find("form", class_="form-offer-editor") or soup.find("div", class_="lot-fields") or soup
+        has_amount = form.find("input", {"name": "amount"}) is not None
         standard_names = {
             "csrf_token", "offer_id", "node_id", "deleted", "active",
             "deactivate_after_sale", "auto_delivery", "price", "amount",
@@ -6518,97 +6513,77 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             "fields[payment_msg][ru]", "fields[payment_msg][en]",
             "fields[images]", "secrets", "query", "online", "auto", "desc",
         }
+        params, seen_names = [], set()
 
-        params = []
-        seen_names = set()
+        def field_name(raw_name: str) -> str:
+            if raw_name.startswith("f-"):
+                return f"fields[{raw_name[2:]}]"
+            if raw_name.startswith("fields["):
+                return raw_name
+            return f"fields[{raw_name}]" if raw_name else ""
 
-        # Универсальный обход: ищем все селекты и радио-кнопки в lot-field, форме или фильтрах
-        for g in soup.find_all("div", class_="form-group"):
-            fid = g.get("data-id") or ""
-            lbl = g.find("label", class_="control-label") or g.find("label")
-            label_text = lbl.text.strip() if lbl else ""
+        for group in form.find_all("div", class_="form-group"):
+            fid = group.get("data-id") or ""
+            label = group.find("label", class_="control-label") or group.find("label")
+            label_text = label.get_text(" ", strip=True) if label else ""
+            radio_box = group.find("div", class_="lot-field-radio-box") or group.find("div", class_="btn-group")
+            if radio_box:
+                inp = group.find("input")
+                name = field_name(((inp.get("name") if inp else "") or fid))
+                options = []
+                for button in radio_box.find_all("button"):
+                    value = (button.get("value") or "").strip()
+                    caption = button.get_text(" ", strip=True)
+                    if value and value.lower() != "все":
+                        options.append({"value": value, "label": caption or value})
+                if name and name not in standard_names and name not in seen_names and options:
+                    seen_names.add(name)
+                    params.append({"name": name, "label": label_text or fid.title() or name, "options": options})
+            select = group.find("select")
+            if select:
+                name = field_name(select.get("name") or fid)
+                options, placeholder = [], ""
+                for option in select.find_all("option"):
+                    value = (option.get("value") or "").strip()
+                    caption = option.get_text(" ", strip=True)
+                    if value:
+                        options.append({"value": value, "label": caption or value})
+                    elif caption:
+                        placeholder = caption
+                if name and name not in standard_names and name not in seen_names and options:
+                    seen_names.add(name)
+                    params.append({"name": name, "label": label_text or placeholder or fid.title() or name, "options": options})
 
-            # Радио-кнопки / кнопки выбора (lot-field-radio-box, btn-group)
-            rbox = g.find("div", class_="lot-field-radio-box") or g.find("div", class_="btn-group")
-            if rbox:
-                inp = g.find("input")
-                raw_name = (inp.get("name") if inp else "") or fid or ""
-                clean_name = f"fields[{raw_name[2:]}]" if raw_name.startswith("f-") else (f"fields[{raw_name}]" if not raw_name.startswith("fields[") and raw_name else raw_name)
-                if not clean_name and fid:
-                    clean_name = f"fields[{fid}]"
-
-                if clean_name and clean_name not in standard_names and clean_name not in seen_names:
-                    options = []
-                    for b in rbox.find_all("button"):
-                        val = b.get("value", "").strip()
-                        txt = b.text.strip()
-                        if not val or val.lower() == "все":
-                            continue
-                        options.append({"value": val, "label": txt or val})
-                    if options:
-                        inferred_label = label_text or (
-                            "Номинал / Количество"
-                            if any("кк" in o["value"].lower() or "токен" in o["value"].lower() for o in options)
-                            else ("Тип" if any("продажа" in o["value"].lower() or "аренда" in o["value"].lower() for o in options) else (fid.title() if fid else "Параметр"))
-                        )
-                        seen_names.add(clean_name)
-                        params.append({
-                            "name": clean_name,
-                            "label": inferred_label,
-                            "options": options,
-                            "selected": options[0]["value"],
-                        })
-                        continue
-
-            # Обязательные текстовые / числовые поля (например, subject, subscribers).
-            # Их нельзя пропускать: FunPay отклоняет сохранение, если они пустые.
-            for inp in g.find_all("input"):
-                input_type = (inp.get("type") or "text").lower()
-                if input_type not in {"text", "number", "search", "tel", "url", "email"}:
-                    continue
-                raw_name = inp.get("name") or ""
-                clean_name = (
-                    f"fields[{raw_name[2:]}]" if raw_name.startswith("f-")
-                    else raw_name if raw_name.startswith("fields[")
-                    else f"fields[{raw_name}]" if raw_name else ""
-                )
-                if clean_name and clean_name not in standard_names and clean_name not in seen_names:
-                    seen_names.add(clean_name)
-                    params.append({
-                        "name": clean_name,
-                        "label": label_text or fid.title() or raw_name,
-                        "input_type": input_type,
-                        "required": inp.has_attr("required") or bool(g.select_one(".text-danger, .help-block")),
-                    })
-
-            # Выпадающие списки (select)
-            sel = g.find("select")
-            if sel:
-                raw_name = sel.get("name") or ""
-                clean_name = f"fields[{raw_name[2:]}]" if raw_name.startswith("f-") else (f"fields[{raw_name}]" if not raw_name.startswith("fields[") and raw_name else raw_name)
-                if not clean_name and fid:
-                    clean_name = f"fields[{fid}]"
-
-                if clean_name and clean_name not in standard_names and clean_name not in seen_names:
-                    options = []
-                    placeholder = ""
-                    for opt in sel.find_all("option"):
-                        v = opt.get("value", "").strip()
-                        t = opt.text.strip()
-                        if not v:
-                            placeholder = t
-                            continue
-                        options.append({"value": v, "label": t or v})
-                    if options:
-                        seen_names.add(clean_name)
-                        params.append({
-                            "name": clean_name,
-                            "label": label_text or placeholder or (fid.title() if fid else "Параметр"),
-                            "options": options,
-                            "selected": options[0]["value"],
-                        })
-                    continue
-
+        # Scan every form control: required text inputs may live outside .form-group.
+        for control in form.find_all(["input", "textarea", "select"]):
+            name = field_name(control.get("name") or "")
+            if not name or name in standard_names or name in seen_names:
+                continue
+            kind = (control.get("type") or "text").lower() if control.name == "input" else control.name
+            if control.name == "select":
+                options = []
+                for option in control.find_all("option"):
+                    value = (option.get("value") or "").strip()
+                    caption = option.get_text(" ", strip=True)
+                    if value:
+                        options.append({"value": value, "label": caption or value})
+                if options:
+                    fallback = name.removeprefix("fields[").rstrip("]").replace("_", " ").title()
+                    params.append({"name": name, "label": fallback, "options": options})
+                    seen_names.add(name)
+                continue
+            if kind not in {"text", "number", "search", "tel", "url", "email", "textarea"}:
+                continue
+            group = control.find_parent("div", class_="form-group")
+            label = (group.find("label", class_="control-label") or group.find("label")) if group else None
+            fallback = name.removeprefix("fields[").rstrip("]").replace("_", " ").title()
+            params.append({
+                "name": name,
+                "label": label.get_text(" ", strip=True) if label else fallback,
+                "input_type": "number" if kind == "number" else "text",
+                "required": control.has_attr("required") or bool(group and group.select_one(".text-danger")),
+            })
+            seen_names.add(name)
         return {"has_amount": has_amount, "params": params}
 
     async def ask_next_funpay_param(target: Message, state: FSMContext) -> None:
@@ -6621,8 +6596,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             sub_name = data.get("fp_subcat_name", "")
             await target.answer(
                 f"Раздел: <b>{html.escape(sub_name)}</b>\n\n"
-                "✍️ <b>Краткое описание (название) лота на русском:</b>\n"
-                "<i>(Оно автоматически переведётся на английский язык)</i>"
+                "✍️ <b>Краткое описание (название) лота:</b>"
             )
             return
 
@@ -6651,9 +6625,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
     async def show_funpay_lot_preview(target: Message, state: FSMContext) -> None:
         data = await state.get_data()
         title_ru = data.get("fp_title_ru", "")
-        title_en = data.get("fp_title_en", "")
         desc_ru = data.get("fp_desc_ru", "")
-        desc_en = data.get("fp_desc_en", "")
         price = data.get("fp_price", 0.0)
         has_amount = data.get("fp_has_amount", True)
         amount = data.get("fp_amount", 1)
@@ -6672,16 +6644,14 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             f"🎮 Игра/раздел: <b>{html.escape(cat_name)}</b> · <b>{html.escape(subcat_name)}</b>\n"
             f"{params_info}"
             f"💰 Цена: <b>{price}</b>{amount_str}\n\n"
-            "🇷🇺 <b>Русская версия:</b>\n"
+            "🧩 <b>Дополнительные параметры:</b>\n"
+            f"{params_info or 'Нет дополнительных параметров.'}\n"
+            "📝 <b>Описание:</b>\n"
             f"<b>Краткое описание:</b> {html.escape(title_ru)}\n"
             f"<b>Подробное описание:</b>\n{html.escape(desc_ru[:400])}{'...' if len(desc_ru) > 400 else ''}\n\n"
-            "🇬🇧 <b>Английская версия (автоперевод):</b>\n"
-            f"<b>Title:</b> {html.escape(title_en)}\n"
-            f"<b>Description:</b>\n{html.escape(desc_en[:400])}{'...' if len(desc_en) > 400 else ''}\n"
         )
         markup = keyboard([
             [("🚀 Опубликовать лот", "fp_new_publish")],
-            [("✏️ Изменить Title (EN)", "fp_new_edit_title_en"), ("✏️ Изменить Desc (EN)", "fp_new_edit_desc_en")],
             [("❌ Отмена", "menu")],
         ])
         await target.answer(preview_text, reply_markup=markup)
@@ -6849,6 +6819,22 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         except Exception as exc:
             logger.warning("Не удалось спарсить форму FunPay offerEdit: %s", exc)
 
+        # FunPay's node 702 editor requires these two fields. Keep an explicit
+        # fallback so they are still requested if the page markup changes.
+        if sub_id == 702:
+            known = {item.get("name") for item in params}
+            for field_name, label, input_type in (
+                ("fields[subject]", "Предмет", "text"),
+                ("fields[subscribers]", "Количество подписчиков", "number"),
+            ):
+                if field_name not in known:
+                    params.append({
+                        "name": field_name,
+                        "label": label,
+                        "input_type": input_type,
+                        "required": True,
+                    })
+
         try:
             await loading_msg.delete()
         except Exception:
@@ -6870,8 +6856,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             await state.set_state(FunPayLotCreateState.title_ru)
             await callback.message.answer(
                 f"Выбран раздел: <b>{html.escape(sub_name)}</b>\n\n"
-                "✍️ <b>Краткое описание (название) лота на русском:</b>\n"
-                "<i>(Оно автоматически переведётся на английский язык)</i>"
+                "✍️ <b>Краткое описание (название) лота:</b>"
             )
 
     @router.callback_query(F.data.startswith("fp_new_pval:"))
@@ -6948,7 +6933,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await state.set_state(FunPayLotCreateState.desc_ru)
         await message.answer(
             "📝 <b>Шаг 2: Полное описание лота:</b>\n"
-            "<i>(Расскажите подробно о товаре, условиях, гарантиях. Оно также переведётся)</i>"
+            "<i>Текст будет сохранён без перевода.</i>"
         )
 
     @router.message(FunPayLotCreateState.desc_ru, F.text)
@@ -7010,20 +6995,8 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         title_ru = data.get("fp_title_ru", "")
         desc_ru = data.get("fp_desc_ru", "")
 
-        title_en = await translate_text_for_lot(message.from_user.id, title_ru)
-        desc_en = await translate_text_for_lot(message.from_user.id, desc_ru)
-
-        payment_msg_en = await translate_text_for_lot(message.from_user.id, msg_val)
-        if not payment_msg_en:
-            payment_msg_en = (
-                "Thank you for your purchase. Please follow the instructions "
-                "provided in the order chat."
-            )
-        await state.update_data(
-            fp_title_en=title_en,
-            fp_desc_en=desc_en,
-            fp_payment_msg_en=payment_msg_en,
-        )
+        # No automatic translation: retain only the text entered by the seller.
+        await state.update_data(fp_title_en="", fp_desc_en="", fp_payment_msg_en="")
         try:
             await loading.delete()
         except Exception:
@@ -7074,23 +7047,34 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             lot_fields = await asyncio.to_thread(runtime.account.get_lot_fields, lot_id=0, node_id=int(subcat_id))
 
             lot_fields.title_ru = data.get("fp_title_ru", "")
-            lot_fields.title_en = data.get("fp_title_en", "")
+            lot_fields.title_en = ""
             lot_fields.description_ru = data.get("fp_desc_ru", "")
-            lot_fields.description_en = data.get("fp_desc_en", "")
+            lot_fields.description_en = ""
             lot_fields.payment_msg_ru = data.get("fp_payment_msg", "")
-            lot_fields.payment_msg_en = data.get("fp_payment_msg_en") or (
-                "Thank you for your purchase. Please follow the instructions "
-                "provided in the order chat."
-            )
+            lot_fields.payment_msg_en = ""
             lot_fields.price = float(data.get("fp_price", 1.0))
             if data.get("fp_amount") is not None:
                 lot_fields.amount = int(data.get("fp_amount"))
             lot_fields.active = True
 
-            # Применяем выбранные параметры категории (способ передачи, регион, тип и т.д.)
+            # Apply every extra field collected from the user.
             chosen_params = data.get("fp_chosen_params", {})
             if chosen_params:
                 lot_fields.edit_fields(chosen_params)
+
+            # Never send an empty value for the required fields FunPay rejected.
+            missing_required = [
+                label for key, label in (
+                    ("fields[subject]", "Предмет"),
+                    ("fields[subscribers]", "Количество подписчиков"),
+                )
+                if key in lot_fields.fields and not str(lot_fields.fields.get(key) or "").strip()
+            ]
+            if missing_required:
+                raise ValueError(
+                    "Не заполнены обязательные поля: " + ", ".join(missing_required)
+                    + ". Вернитесь к созданию лота и заполните их."
+                )
 
             await asyncio.to_thread(runtime.account.save_lot, lot_fields)
         except Exception as exc:
@@ -7118,7 +7102,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             f"🎮 Игра: <b>{html.escape(cat_name)}</b>\n"
             f"📦 Название: <b>{html.escape(title_ru)}</b>\n"
             f"💰 Цена: <b>{data.get('fp_price')}</b> · Наличие: <b>{data.get('fp_amount')} шт.</b>\n"
-            "🌐 Английская версия автоматически заполнена и сохранена.",
+            "Перевод отключён: сохранён введённый вами текст.",
             reply_markup=keyboard([[("➕ Выставить ещё лот", "fp_lot_create"), ("⬅️ Меню", "menu")]]),
         )
 
