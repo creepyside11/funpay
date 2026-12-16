@@ -4,10 +4,12 @@ import asyncio
 import base64
 import hashlib
 import html
+import json
 import logging
 import os
 import re
 import threading
+import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -68,7 +70,7 @@ from playerok_plugin_system import (
     playerok_ready_plugin_source,
     playerok_setting_label,
 )
-from funpay_lot_forms import FormError, parse_lot_form, validate_field, choose_value, build_lot_payload
+from funpay_lot_forms import LOT_TEXT_PAIRS, FormError, parse_lot_form, validate_field, choose_value, build_lot_payload
 from lot_translation import TranslationError, translate_to_en
 from decimal import Decimal, InvalidOperation
 from plugin_system import PluginData, PluginManager, PluginValidationError
@@ -4787,7 +4789,7 @@ def call_custom_ai_translate(base_url: str, api_token: str, model_id: str, promp
 
     # 1. Anthropic API
     if "anthropic.com" in url:
-        endpoint = f"{url}/v1/messages" if not url.endswith("/v1/messages") else url
+        endpoint = url.removesuffix("/v1/messages").removesuffix("/v1") + "/v1/messages"
         headers = {
             "x-api-key": api_token,
             "anthropic-version": "2023-06-01",
@@ -6345,7 +6347,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                         model_id,
                         cleaned,
                     )
-                    if res and len(res.strip()) > 0:
+                    if res and res.strip() and not re.search(r"[а-яёА-ЯЁ]", res):
                         return res.strip()
         except Exception as exc:
             logger.warning("Ошибка перевода через кастомную модель ИИ: %s", exc)
@@ -6439,8 +6441,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
     def funpay_payload_inputs(form: dict, chosen: dict) -> dict:
         """Оставляем только поля формы: скрытые дефолты добавит build_lot_payload."""
         editable = {item["name"] for item in form.get("params", [])}
-        editable |= {name for name in form.get("controls", {}) if name != "fields[images]"}
-        editable.add("fields[images]")
+        editable.update(name for name, field in form["controls"].items() if field["kind"] != "hidden")
         return {name: value for name, value in (chosen or {}).items() if name in editable}
 
     def lot_fields_queue(form: dict) -> list[dict]:
@@ -6453,7 +6454,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             "deactivate_after_sale", "active", "fields[images]",
         ]
         for name in order:
-            if name in controls:
+            if name in controls and controls[name]["kind"] != "hidden":
                 fields.append(dict(controls[name]))
         return fields
 
@@ -6474,7 +6475,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             await state.update_data(fp_param_index=idx + 1)
             await ask_next_funpay_param(target, state)
             return
-        label = html.escape(field["label"])
+        label = html.escape(lot_field_label(field))
         rows = []
         value = data.get("fp_chosen_params", {}).get(name, field.get("selected"))
         options = field.get("options", [])
@@ -6528,10 +6529,13 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             return
         chosen = dict(data.get("fp_chosen_params", {}))
         chosen[field["name"]] = normalized if normalized is not None else ""
-        await state.update_data(fp_chosen_params=chosen, fp_param_index=int(data["fp_param_index"])+1)
+        errors = dict(data.get("fp_translation_errors", {}))
+        errors.pop(field["name"], None)
+        await state.update_data(fp_chosen_params=chosen, fp_param_index=int(data["fp_param_index"])+1,
+                                fp_translation_errors=errors)
         if data.get("fp_edit_one"):
             await state.update_data(fp_edit_one=False, fp_edit_return=False)
-            if field["name"].endswith("[ru]"):
+            if field["name"] in LOT_TEXT_PAIRS:
                 await prepare_funpay_translation(target, state)
             else:
                 await show_funpay_lot_preview(target, state)
@@ -6542,28 +6546,62 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         data = await state.get_data()
         chosen = dict(data.get("fp_chosen_params", {}))
         controls = data.get("fp_form", {}).get("controls", {})
-        errors = []
-        for field in ("summary", "desc", "payment_msg"):
-            ru, en = f"fields[{field}][ru]", f"fields[{field}][en]"
+        errors = {}
+        sources = dict(data.get("fp_translation_sources", {}))
+        for ru, en in LOT_TEXT_PAIRS.items():
+            if en not in controls or controls.get(ru, {}).get("kind") not in {"text", "textarea"}:
+                continue
             source = str(chosen.get(ru) or "")
-            if en not in controls: continue
-            if not force and data.get("fp_translation_sources", {}).get(ru) == source and chosen.get(en): continue
+            unchanged = sources.get(ru) == source
+            if not force and unchanged and chosen.get(en):
+                continue
             try:
                 translated = await translate_text_for_lot(target.chat.id, source)
                 chosen[en] = validate_field(controls[en], translated)
-            except (TranslationError, FormError, ValueError) as exc:
-                chosen[en] = ""
-                errors.append(f"{controls[en]['label']}: {exc}")
-        sources = {f"fields[{f}][ru]": str(chosen.get(f"fields[{f}][ru]") or "") for f in ("summary","desc","payment_msg")}
+            except (TranslationError, ValueError) as exc:
+                if not unchanged:
+                    chosen[en] = ""
+                errors[en] = f"{controls[en]['label']} (EN): {exc}"
+            sources[ru] = source
         await state.update_data(fp_chosen_params=chosen, fp_translation_sources=sources, fp_translation_errors=errors)
         await show_funpay_lot_preview(target, state)
+
+    def lot_field_label(field: dict) -> str:
+        name = field["name"]
+        if name in LOT_TEXT_PAIRS:
+            return f"{field['label']} (RU)"
+        if name in LOT_TEXT_PAIRS.values():
+            return f"{field['label']} (EN)"
+        return field["label"]
+
+    async def send_lot_preview(target: Message, state: FSMContext, text: str, **kwargs) -> None:
+        sent = await target.answer(text, **kwargs)
+        data = await state.get_data()
+        ids = data.get("fp_preview_ids", [])
+        if sent.message_id not in ids:
+            await state.update_data(fp_preview_ids=[*ids, sent.message_id])
+
+    async def delete_lot_previews(target: Message, ids: list[int]) -> None:
+        # Only messages sent by this draft, including older previews after edits.
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            try:
+                await target.bot.delete_messages(chat_id=target.chat.id, message_ids=batch)
+            except TelegramBadRequest:
+                for message_id in batch:
+                    try:
+                        await target.bot.delete_message(chat_id=target.chat.id, message_id=message_id)
+                    except Exception:
+                        logger.debug("Не удалось удалить сообщение предпросмотра %s", message_id)
+            except Exception:
+                logger.warning("Не удалось удалить предпросмотр лота", exc_info=True)
 
     async def show_funpay_lot_preview(target: Message, state: FSMContext) -> None:
         await state.set_state(FunPayLotCreateState.preview)
         data = await state.get_data()
         chosen = data.get("fp_chosen_params", {})
         form = data.get("fp_form", {})
-        await target.answer(
+        await send_lot_preview(target, state,
             f"<b>Предпросмотр лота · {html.escape(data.get('fp_subcat_name', ''))}</b>\n"
             "Проверьте поля и обе языковые версии перед публикацией."
         )
@@ -6581,13 +6619,13 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             text = ", ".join(str(labels.get(v, v)) for v in values if v is not None) or "—"
             # Escape after splitting: each Telegram message stays under 4096 chars.
             for chunk in (text[i:i+900] for i in range(0, len(text), 900)):
-                await target.answer(f"<b>{html.escape(field['label'])}</b>\n{html.escape(chunk)}")
-        errors = data.get("fp_translation_errors", [])
+                await send_lot_preview(target, state, f"<b>{html.escape(lot_field_label(field))}</b>\n{html.escape(chunk)}")
+        errors = data.get("fp_translation_errors", {})
         if errors:
-            await target.answer("⚠️ Перевод требует проверки:\n" + html.escape("\n".join(errors)[:900]))
+            await send_lot_preview(target, state, "⚠️ Перевод требует проверки:\n" + html.escape("\n".join(errors.values())[:900]))
         rows = [[("✏️ Изменить поле", "fp_new_fields"), ("🌐 Повторить перевод", "fp_new_translate")],
                 [("🚀 Опубликовать лот", "fp_new_publish")], [("❌ Отмена", "menu")]]
-        await target.answer("Публикация отправит лот на FunPay.", reply_markup=keyboard(rows))
+        await send_lot_preview(target, state, "Публикация отправит лот на FunPay.", reply_markup=keyboard(rows))
 
     @router.callback_query(F.data == "fp_lot_create")
     async def funpay_lot_create_start(callback: CallbackQuery, state: FSMContext) -> None:
@@ -6720,7 +6758,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 response = await asyncio.to_thread(
                     runtime.account.method, "get", f"lots/offerEdit?{query}", {}, {}, raise_not_200=True,
                 )
-                form = parse_lot_form(response.content.decode("utf-8", errors="replace"))
+                form = parse_lot_form(response.content.decode("utf-8", errors="replace"), for_creation=True)
                 if form.get("unsupported"):
                     raise FormError("unsupported")
                 break
@@ -6748,7 +6786,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await state.update_data(
             fp_subcat_id=sub_id, fp_subcat_name=sub_name,
             fp_form=form, fp_params=fields, fp_param_index=0,
-            fp_chosen_params=defaults, fp_translation_errors=[], fp_translation_sources={},
+            fp_chosen_params=defaults, fp_translation_errors={}, fp_translation_sources={},
             fp_edit_return=False, fp_nonce=os.urandom(4).hex(),
         )
         await ask_next_funpay_param(callback.message, state)
@@ -6859,9 +6897,9 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         fields = lot_fields_queue(form)
         fields += [dict(meta) for name, meta in form.get("controls", {}).items() if name.endswith("[en]")]
         await state.update_data(fp_params=fields)
-        rows = [[(clipped(f["label"], 60), f"fp_new_edit:{i}")] for i,f in enumerate(fields)]
+        rows = [[(clipped(lot_field_label(f), 60), f"fp_new_edit:{i}")] for i,f in enumerate(fields)]
         rows.append([("Назад к предпросмотру", "fp_new_preview")])
-        await callback.message.answer("Выберите поле для изменения:", reply_markup=keyboard(rows))
+        await send_lot_preview(callback.message, state, "Выберите поле для изменения:", reply_markup=keyboard(rows))
 
     @router.callback_query(F.data.startswith("fp_new_edit:"))
     async def funpay_lot_edit_pick(callback: CallbackQuery, state: FSMContext) -> None:
@@ -6904,8 +6942,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             try:
                 payload = build_lot_payload(form, funpay_payload_inputs(form, data.get("fp_chosen_params", {})))
                 # Translate failure cannot silently publish an empty English version.
-                for part in ("summary", "desc", "payment_msg"):
-                    ru, en = f"fields[{part}][ru]", f"fields[{part}][en]"
+                for ru, en in LOT_TEXT_PAIRS.items():
                     if en in form["controls"] and payload.get(ru) and not payload.get(en):
                         raise FormError("Не заполнена английская версия: " + form["controls"][en]["label"] + ". Повторите перевод или измените поле.")
                 price = Decimal(str(payload.get("price", "0")).replace(",", "."))
@@ -6916,7 +6953,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                     raise FormError("Для автовыдачи добавьте товары или выключите её.")
             except (FormError, InvalidOperation, ValueError) as exc:
                 await callback.answer("Проверьте поля лота", show_alert=True)
-                await callback.message.answer(html.escape(str(exc)))
+                await send_lot_preview(callback.message, state, html.escape(str(exc)))
                 return
             await callback.answer("Публикую лот…")
             await state.set_state(FunPayLotCreateState.publishing)
@@ -6925,10 +6962,16 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 response = await asyncio.to_thread(
                     runtime.account.method, "get", f"lots/offerEdit?node={int(subcat_id)}", {}, {}, raise_not_200=True,
                 )
-                fresh = parse_lot_form(response.content.decode("utf-8", errors="replace"))
+                fresh = parse_lot_form(response.content.decode("utf-8", errors="replace"), for_creation=True)
                 if fresh.get("unsupported"):
                     raise FormError("Форма FunPay изменилась. Откройте создание лота заново.")
-                payload = build_lot_payload(fresh, funpay_payload_inputs(fresh, data.get("fp_chosen_params", {})))
+                chosen = data.get("fp_chosen_params", {})
+                payload = build_lot_payload(fresh, funpay_payload_inputs(fresh, chosen))
+                for ru, en in LOT_TEXT_PAIRS.items():
+                    if (chosen.get(en) and payload.get(en) != chosen[en]) or (
+                        payload.get(ru) and en in fresh["controls"] and not payload.get(en)
+                    ):
+                        raise FormError("Изменились языковые поля FunPay. Откройте создание лота заново.")
                 payload["node_id"] = str(subcat_id)
                 payload["offer_id"] = "0"
                 lot_fields = types.LotFields(0, payload)
@@ -6936,7 +6979,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             except Exception as exc:
                 logger.exception("Ошибка публикации лота на FunPay")
                 await state.set_state(FunPayLotCreateState.preview)
-                await callback.message.answer(
+                await send_lot_preview(callback.message, state,
                     "Не удалось подтвердить публикацию. Черновик сохранён.\n"
                     + html.escape(str(exc)[:900])
                     + "\nЕсли запрос прервался, проверьте «Мои лоты» перед повторной отправкой.",
@@ -6944,6 +6987,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 )
                 return
             await state.clear()
+            await delete_lot_previews(callback.message, data.get("fp_preview_ids", []))
             await callback.message.answer(
                 "✅ Лот сохранён на FunPay. Русские и английские поля отправлены вместе с выбранными параметрами.",
                 reply_markup=keyboard([[("Выставить ещё", "fp_lot_create"), ("Меню", "menu")]]),

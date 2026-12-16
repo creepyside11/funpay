@@ -66,7 +66,7 @@ class PanelBot(Bot):
             if method.text:
                 self.alerts.append(plain(method.text))
             return True
-        if name == "deleteMessage":
+        if name in {"deleteMessage", "deleteMessages"}:
             return True
         if name not in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
             raise ControlError("Откройте это действие в Telegram.")

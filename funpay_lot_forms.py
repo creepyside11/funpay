@@ -17,11 +17,15 @@ class FormError(ValueError):
     """The response is not an editor or an answer cannot be submitted."""
 
 
+LOT_TEXT_PAIRS = {
+    f"fields[{field}][ru]": f"fields[{field}][en]"
+    for field in ("summary", "desc", "payment_msg")
+}
+_LOCALIZED_NAMES = set(LOT_TEXT_PAIRS) | set(LOT_TEXT_PAIRS.values())
 STANDARD_NAMES = {
     "price", "amount", "active", "auto_delivery", "deactivate_after_sale",
     "secrets", "fields[images]",
-    *(f"fields[{field}][{lang}]" for field in ("summary", "desc", "payment_msg")
-      for lang in ("ru", "en")),
+    *_LOCALIZED_NAMES,
 }
 _TEXT_KINDS = {"text", "textarea", "number", "email", "url", "search", "tel"}
 _PLACEHOLDER = re.compile(r"^(?:[-—–]+|выбер(?:ите|и)\b.*|select\b.*|choose\b.*|please\s+select\b.*)$", re.I)
@@ -130,11 +134,11 @@ def _placeholder(option, select, first):
     return select.has_attr("required") and first and bool(_PLACEHOLDER.fullmatch(option.get_text(" ", strip=True)))
 
 
-def parse_lot_form(html: str) -> dict:
+def parse_lot_form(html: str, *, for_creation: bool = False) -> dict:
     """Parse only an actual form.form-offer-editor; otherwise raise FormError.
 
-    Disabled/hidden-ancestor controls are ignored, except actual hidden inputs
-    remain in defaults. Submit buttons have no default successful value.
+    Inactive language tabs still contain submittable text. Other hidden
+    controls are ignored except hidden inputs, which remain in defaults.
     """
     if not isinstance(html, str) or not html.strip():
         raise FormError("Empty offer editor response")
@@ -188,15 +192,18 @@ def parse_lot_form(html: str) -> dict:
             consumed.update(id(b) for b in buttons)
         elif node["name"] in STANDARD_NAMES:
             hidden_kind = "image" if node["name"] == "fields[images]" else "hidden"
+            if for_creation and node["name"] in LOT_TEXT_PAIRS.values():
+                hidden_kind = "text"
             meta = _metadata(node, form, hidden_kind, node["name"])
             meta["selected"] = str(node.get("value", ""))
             add(meta)
 
     for node in nodes:
-        if id(node) in consumed or _disabled(node, form) or _hidden(node, form):
-            continue
         name = node.get("name")
         kind = str(node.get("type", "text")).lower() if node.name == "input" else node.name
+        localized = name in _LOCALIZED_NAMES and kind in {"text", "textarea"}
+        if id(node) in consumed or _disabled(node, form) or (not localized and _hidden(node, form)):
+            continue
         if node.name == "button" or kind in {"submit", "reset", "button", "image"}:
             continue
         if not name:
@@ -263,6 +270,17 @@ def parse_lot_form(html: str) -> dict:
                     meta["selected"] = str(node.get("value", ""))
                     _append(defaults, name, meta["selected"])
                 result["unsupported"].append(dict(label=meta["label"], kind=kind))
+    if for_creation:
+        # LotFields.renew_fields always sends the EN counterparts, even when
+        # the editor renders only the active language. Never enable disabled fields.
+        declared = {node.get("name") for node in nodes}
+        controls = result["controls"]
+        for ru, en in LOT_TEXT_PAIRS.items():
+            if ru in controls and controls[ru]["kind"] in {"text", "textarea"} and en not in declared:
+                source = controls[ru]
+                controls[en] = dict(name=en, label=source["label"], kind=source["kind"],
+                                    constraints=source["constraints"].copy(), options=[],
+                                    selected="", required=False)
     return result
 
 
