@@ -187,7 +187,8 @@ async def _ensure_schema() -> None:
             ADD COLUMN IF NOT EXISTS ai_token_enc TEXT,
             ADD COLUMN IF NOT EXISTS ai_model TEXT,
             ADD COLUMN IF NOT EXISTS ai_sample TEXT,
-            ADD COLUMN IF NOT EXISTS ai_markup TEXT;
+            ADD COLUMN IF NOT EXISTS ai_markup TEXT,
+            ADD COLUMN IF NOT EXISTS last_bulk_report TEXT;
         ALTER TABLE autosmm_lot_rules
             ADD COLUMN IF NOT EXISTS min_units INTEGER,
             ADD COLUMN IF NOT EXISTS max_units INTEGER,
@@ -1365,6 +1366,7 @@ def _bulk_menu(chat):
                             reply_markup=_markup([("Обновить статус", "asm:bulk:menu"), ("Стоп", "asm:bulk:stop")]))
         return
     cfg = _sync(_settings())
+    report = _progress if _progress != "Ещё не запускалось" else cfg["last_bulk_report"] or _progress
     rows = []
     for key, (label, _) in _AI_FIELDS.items():
         value = cfg[key]
@@ -1378,7 +1380,7 @@ def _bulk_menu(chat):
                  [("← AutoSmm", SETTINGS_CALLBACK)]])
     _bot().send_message(chat, "<b>Массовое выставление с ИИ</b>\nTelegram · YouTube · TikTok · Instagram · Twitch\n"
                         "Настройте SMM API в AutoSmm и отдельно укажите данные ИИ ниже. "
-                        "Модель получит образец и данные услуг.\n\n"+html.escape(_progress),
+                        "Модель получит образец и данные услуг.\n\n"+html.escape(report),
                         reply_markup=_markup(*rows))
 
 
@@ -1463,7 +1465,11 @@ def _bulk_callback(chat, action):
     elif action == "stop":
         _stop_bulk.set()
         _preview.clear()
-        _bot().send_message(chat, "Остановка после текущей услуги." if _bulk_lock.locked() else "Нет активной публикации.")
+        if _bulk_lock.locked():
+            _bot().send_message(chat, "Останавливаю очередь. Уже обработано:\n"+html.escape(_progress),
+                                reply_markup=_markup([("Посмотреть отчёт", "asm:bulk:menu")]))
+        else:
+            _bulk_menu(chat)
     elif action == "preview":
         cfg = _sync(_settings())
         if not all(cfg[k] for k in _AI_FIELDS) or not _api_token(cfg):
@@ -1884,6 +1890,7 @@ async def _publish_all(chat, cfg, items):
                     _stop_bulk.set()
             counts[status] += 1
             done += 1
+            _progress = live(f"#{sid} · {status}")
             if status == "ошибки" and counts["ошибки"] == 1:
                 try:
                     await asyncio.to_thread(_bot().send_message, chat, html.escape(live("Первая ошибка в очереди")))
@@ -1925,8 +1932,15 @@ async def _publish_all(chat, cfg, items):
         for task in tasks.values():
             task.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
-        _bulk_lock.release()
-    await asyncio.to_thread(_bot().send_message, chat, html.escape(_progress),
+        report = _progress
+        try:
+            await _db().execute("UPDATE autosmm_settings SET last_bulk_report=$2 WHERE telegram_id=$1",
+                                _telegram_id(), report)
+        except Exception:
+            logger.warning("AutoSmm: не удалось сохранить отчёт")
+        finally:
+            _bulk_lock.release()
+    await asyncio.to_thread(_bot().send_message, chat, html.escape(report),
                             reply_markup=_markup([("К настройкам", "asm:bulk:menu")]))
 
 
