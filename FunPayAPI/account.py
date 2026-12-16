@@ -30,6 +30,12 @@ from .common import exceptions, utils, enums
 logger = logging.getLogger("FunPayAPI.account")
 PRIVATE_CHAT_ID_RE = re.compile(r"users-\d+-\d+$")
 
+def _initial_lot_price(value: str | None) -> float:
+    """Return a safe placeholder for a blank new-lot price field."""
+    if value is None or not value.strip():
+        return 1.0
+    return float(value)
+
 
 class Account:
     """
@@ -1818,8 +1824,11 @@ class Account:
             pm_price = float(pm_price.replace(" ", ""))
             pm_currency = parse_currency(pm_currency)
             payment_methods.append(PaymentMethod(pm.find("th").text, pm_price, pm_currency, i))
+        # New-lot forms initially return an empty price; the bot sets the real
+        # price later in the creation flow. Use a harmless placeholder here.
         calc_result = CalcResult(types.SubCategoryTypes.COMMON, subcategory.id, payment_methods,
-                                 float(result["price"]), None, types.Currency.UNKNOWN, currency)
+                                 _initial_lot_price(result.get("price")), None,
+                                 types.Currency.UNKNOWN, currency)
         db_amount = json.loads(html.unescape(bs.get("data-offer"))).get("amount")
         return types.LotFields(lot_id, result, subcategory, currency, calc_result, db_amount)
 
