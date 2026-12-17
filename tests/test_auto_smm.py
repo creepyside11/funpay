@@ -451,3 +451,133 @@ def test_prepare_3815_complete_payload(monkeypatch, initial, repairs):
     assert payload["fields[type]"] == "2"
     assert payload["fields[info]"] == "Telegram"
     assert payload["amount"] == "2000"
+
+
+@pytest.mark.parametrize("mode", ["arrays", "formatted", "renumbered", "lines"])
+def test_realistic_multislot_preview(monkeypatch, mode):
+    from types import SimpleNamespace
+    title = "█▆▄▂▁ ◆ TELEGRAM 🟦 | ПОДПИСЧИКИ 🔵 | [ БЕЗ ГАРАНТИИ ] 🟦 | АВТОНАКРУТКА 24/7 ◆ ▁▂▄▆█"
+    desc = ("【🟦】 ◈ Информация об услуге\n\n「▸」 Макс. заказ: 100 000 шт.\n"
+            "「◇」 Мин. заказ: 10 шт.\n「☆」 Гарантия: без гарантии")
+    form = """<form class="form-offer-editor"><input name="fields[summary][ru]">
+    <textarea name="fields[desc][ru]"></textarea><input name="amount"><input name="price">
+    <select name="fields[type]"><option value="1">Подписчики</option>
+    <option value="2">Рефералы</option></select></form>"""
+    cfg = dict(ai_sample=title+"\n"+desc, ai_model="test", ai_url="https://example.test", ai_token_enc="test")
+    item = dict(service=3815, network="Telegram", name="Рефералы Telegram",
+                min=25, max=2000, price="0.05")
+    monkeypatch.setattr(plugin, "_nodes", lambda n: {"9": "Услуги Telegram"})
+    account = SimpleNamespace(method=lambda *a, **kw: _response(form))
+    monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=account))
+    monkeypatch.setattr(plugin, "_secret_box", lambda: type("Box", (), {"decrypt": str}))
+    replies = {"ru": {"title": ["Telegram", "Рефералы", "Без гарантии", "Авто 24/7"],
+                      "desc": ["Рефералы за штуку", "Макс", "Мин", "Гарантия отсутствует"]},
+               "en": {"title": ["Telegram", "Referrals", "No warranty", "Auto 24/7"],
+                      "desc": ["Referrals per unit", "Max", "Min", "No warranty"]}}
+    calls = []
+
+    def post(url, json, **kwargs):
+        assert url == "https://example.test/chat/completions"
+        user = json["messages"][1]["content"]
+        calls.append(user)
+        if "response_format" not in json:
+            assert mode == "lines"
+            lang = "en" if "английском" in json["messages"][0]["content"] else "ru"
+            names = [line.split(":")[0] for line in user.splitlines()[1:] if line.strip()]
+            values = replies[lang]["title"] + replies[lang]["desc"]
+            content = "\n".join(f"{key}: {value}" for key, value in zip(names, values, strict=True))
+        else:
+            data = plugin.json.loads(user)
+            if "output_template" not in data:
+                assert "РЕФЕРАЛЫ" in data["title"]
+                result = {"params": {"p1": "2"}}
+            elif mode == "formatted":
+                result = {lang: {"title": " | ".join(v["title"]), "description": "\n".join(v["desc"])}
+                          for lang, v in replies.items()}
+            elif mode == "renumbered":
+                result = {lang: {k: {str(i): v for i, v in enumerate(values)} for k, values in group.items()}
+                          for lang, group in replies.items()}
+            else:
+                result = replies if mode == "arrays" else {"ru": {"title": "", "desc": ""}}
+            content = plugin.json.dumps(result)
+        return _response(plugin.json.dumps({"choices": [{"message": {"content": content}}]}))
+
+    monkeypatch.setattr(plugin.requests, "post", post)
+    messages = []
+    monkeypatch.setattr(plugin, "_bot", lambda: SimpleNamespace(send_message=lambda chat, text: messages.append(text)))
+    monkeypatch.setattr(plugin, "_progress", "")
+    lock = plugin.Lock()
+    lock.acquire()
+    monkeypatch.setattr(plugin, "_bulk_lock", lock)
+    asyncio.run(plugin._check_one(1, cfg, item))
+    assert not lock.locked()
+    text = "".join(messages)
+    assert "◆ TELEGRAM 🟦 | РЕФЕРАЛЫ 🔵" in text
+    assert "◆ TELEGRAM 🟦 | REFERRALS 🔵" in text
+    assert "Макс. заказ: 2 000 шт." in text and "Minimum order: 25 units" in text
+    assert len(calls) == (4 if mode == "lines" else 2)
+
+
+@pytest.mark.parametrize("options, expected", [
+    (["Подписчики", "Рефералы", "Прочее"], "Рефералы"),
+    (["Подписчики", "Другие услуги"], "Другие услуги"),
+    (["Подписчики", "Просмотры"], None),
+])
+def test_type_after_ai_skip(monkeypatch, options, expected):
+    calls = []
+
+    async def skipped(*args):
+        calls.append(True)
+        return {"skip": True}
+
+    monkeypatch.setattr(plugin, "_prepare_request", skipped)
+    field = dict(name="fields[type]", label="Тип услуги",
+                 options=[dict(label=k, value=k) for k in options])
+    lot = {"fields[summary][ru]": "Рефералы", "fields[desc][ru]": "Старт по ссылке"}
+    request = plugin._classify({}, {"name": "Telegram рефералы"}, "Telegram", {"p1": field}, lot)
+    if expected:
+        assert asyncio.run(request) == {"fields[type]": expected}
+    else:
+        with pytest.raises(plugin._NoServiceType):
+            asyncio.run(request)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("response, confirmed", [({"offer_id": 55}, True), (None, False)])
+def test_accepted_before_binding_and_recovery_without_repost(monkeypatch, response, confirmed):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, AsyncMock
+    titles = dict(ru="◆ Telegram 🟦 Рефералы", en="◆ Telegram 🟦 Referrals")
+    payload = {"node_id": "9", "amount": "500", **{f"fields[summary][{k}]": v for k, v in titles.items()}}
+    item = dict(service=3815, min=5)
+    record = dict(marker=plugin.json.dumps(titles), node_id=9, service_id=3815)
+    db = SimpleNamespace(fetchrow=AsyncMock(side_effect=[record, {"marker": "ok"}]), execute=AsyncMock())
+    monkeypatch.setattr(plugin, "_db", lambda: db)
+    monkeypatch.setattr(plugin, "_telegram_id", lambda: 1)
+    save = Mock(return_value=response)
+    monkeypatch.setattr(plugin, "_save_offer", save)
+    lot = SimpleNamespace(id=55, description="Telegram Рефер…")
+    inventory = AsyncMock(side_effect=[[], [], [lot]])
+    monkeypatch.setattr(plugin, "_inventory", inventory)
+    fields = SimpleNamespace(title_ru=titles["ru"], title_en="")
+    account = SimpleNamespace(get_lot_fields=Mock(return_value=fields))
+    monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=account))
+    accepted, unresolved = set(), {}
+    args = (set(), {}, asyncio.Lock(), unresolved, accepted)
+    assert asyncio.run(plugin._publish_one(item, payload, None, *args)) == "на сверке"
+    assert accepted == ({3815} if confirmed else set())
+    pending, detail = unresolved[3815]
+    assert ("FunPay принял" in detail) == confirmed
+    assert asyncio.run(plugin._publish_one(item, None, pending, *args)) == "привязано"
+    save.assert_called_once()
+    assert db.fetchrow.call_args.args[4] == "55"
+
+
+def test_no_binding_by_id_or_prefix_alone(monkeypatch):
+    from types import SimpleNamespace
+    titles = dict(ru="Telegram Рефералы 1", en="Telegram Referrals 1")
+    record = dict(marker=plugin.json.dumps(titles), offer_hint=55, node_id=9, service_id=3815)
+    lot = SimpleNamespace(id=55, description="Telegram Рефералы…")
+    account = SimpleNamespace(get_lot_fields=lambda _: SimpleNamespace(title_ru="Telegram Рефералы 2", title_en=""))
+    monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=account))
+    assert not asyncio.run(plugin._bind_publication(record, [lot], check_details=True, new_ids={"55"}))

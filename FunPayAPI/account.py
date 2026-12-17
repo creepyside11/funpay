@@ -1884,11 +1884,13 @@ class Account:
 
             raise exceptions.LotSavingError(response, json_response.get("error"), id_, errors_dict)
 
+        return json_response
+
     def save_chip(self, chip_fields: types.ChipFields, locale: Literal["ru", "en", "uk"] | None = None):
         self.save_offer(chip_fields, locale)
 
     def save_lot(self, lot_fields: types.LotFields, locale: Literal["ru", "en", "uk"] | None = None):
-        self.save_offer(lot_fields, locale)
+        return self.save_offer(lot_fields, locale)
 
     def delete_lot(self, lot_id: int) -> None:
         """
