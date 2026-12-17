@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="/miniapp/brand.svg">
   <title>FunPay · Кабинет продавца</title>
-  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=4">
+  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=5">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script defer src="/miniapp/app.js?v=dashboard-5"></script>
+  <script defer src="/miniapp/app.js?v=dashboard-6"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -244,12 +244,24 @@
     <div class="panel-head"><h2 id="thread-name"></h2><button class="icon-button" id="thread-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>
     <div id="timeline"><button id="older" class="button button-secondary" hidden>Загрузить ещё</button><div id="messages"></div></div>
     <p id="chat-error" role="alert" hidden></p>
+    <div id="quick-toolbar" class="quick-toolbar" hidden>
+      <button type="button" class="quick-open" id="quick-open"><svg class="icon"><use href="#i-zap"/></svg> Шаблоны</button>
+      <div id="quick-chips" class="quick-chips" aria-label="Быстрые ответы"></div>
+    </div>
     <form id="compose">
       <input type="file" id="photo" hidden accept="image/png,image/jpeg">
       <button class="icon-button" type="button" id="attach" aria-label="Прикрепить фото"><svg class="icon"><use href="#i-photo"/></svg></button>
       <textarea rows="1" id="reply" placeholder="Сообщение" aria-label="Ответ" maxlength="4000"></textarea>
       <button class="icon-button" aria-label="Отправить"><svg class="icon"><use href="#i-arrow"/></svg></button>
     </form>
+  </dialog>
+  <dialog id="quick-sheet" class="detail invite-sheet quick-sheet" aria-labelledby="quick-title">
+    <div class="invite-sheet-head">
+      <span class="access-icon"><svg class="icon"><use href="#i-zap"/></svg></span>
+      <div><p class="access-eyebrow">ПЕРЕПИСКА</p><h2 id="quick-title">Быстрые ответы</h2></div>
+      <button type="button" class="icon-button" id="quick-close" aria-label="Закрыть шаблоны"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="quick-body"></div>
   </dialog>
 </body>
 </html>

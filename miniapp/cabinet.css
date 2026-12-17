@@ -182,3 +182,28 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
 .chat-review-rating { color:#ffc96b; letter-spacing:.12em; width:max-content; }
 .chat-review-reply { display:grid; gap:4px; padding-left:8px; border-left:2px solid rgba(146,139,255,.55); }
 .chat-review-reply > span { font-size:.8rem; font-weight:600; }
+
+.quick-toolbar { display:flex; flex:none; align-items:center; gap:7px; padding:7px 0 0; min-width:0; }
+.quick-open,.quick-chip { min-height:40px; white-space:nowrap; border:1px solid #405672; border-radius:9px; background:#1b2b42; color:#d5e6fb; font-size:12px; font-weight:680; padding:6px 9px; }
+.quick-open { display:flex; align-items:center; gap:5px; flex:none; background:#24484c; border-color:#4b7777; color:#b3f5e1; }
+.quick-open .icon { width:15px; height:15px; }
+.quick-chips { display:flex; gap:5px; min-width:0; overflow:auto; scrollbar-width:thin; }
+.quick-chip { flex:none; max-width:140px; text-overflow:ellipsis; overflow:hidden; }
+.quick-open:hover,.quick-chip:hover { background:#29465a; }
+#quick-body { display:flex; flex-direction:column; min-height:0; overflow:auto; overscroll-behavior:contain; }
+.quick-sheet-controls { padding:13px 15px 0; display:grid; gap:8px; }
+.quick-hint { margin:0; color:#bad1e4; font-size:13px; line-height:1.45; }
+.quick-search { width:100%; min-width:0; min-height:42px; padding:9px 10px; font:inherit; font-size:16px; border:1px solid #48627a; border-radius:9px; background:#0f1b2a; color:#e7f2ff; }
+.quick-add { justify-self:start; gap:7px; }
+.quick-add .icon { width:15px; height:15px; }
+.quick-list { display:grid; gap:7px; padding:10px 15px 16px; }
+.quick-list h3 { margin:6px 0 0; color:#acc4db; font-size:13px; font-weight:680; }
+.quick-card { display:flex; min-width:0; align-items:stretch; border:1px solid #374d64; border-radius:11px; background:#18273a; }
+.quick-use { display:grid; gap:4px; flex:1; min-width:0; padding:10px; border:0; background:transparent; text-align:left; color:#eaf4ff; }
+.quick-use strong,.quick-use span { overflow-wrap:anywhere; }
+.quick-use span { color:#bcd0e5; font-size:13px; white-space:pre-wrap; }
+.quick-use:hover,.quick-edit:hover { background:#254356; }
+.quick-edit { flex:none; background:#1b3043; color:#b9f3e1; border:0; border-left:1px solid #3c556d; border-radius:0 10px 10px 0; font-size:12px; }
+.quick-form { margin:0; padding:13px 15px 17px; }
+.quick-form label { display:grid; gap:6px; font-size:14px; }
+.quick-form-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }

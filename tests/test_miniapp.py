@@ -603,3 +603,36 @@ def test_miniapp_review_settings_edit_all_ratings_and_preview_without_sending():
         with pytest.raises(ControlError, match="владельцу"):
             await dash.controls.menu(70, rt, {"tool": "review_replies"}, ("a" * 24, frozenset({"orders", "chats"})))
     asyncio.run(run())
+
+
+def test_quick_replies_owner_only_and_scoped_to_active_account():
+    async def run():
+        dash, rt = dashboard()
+        ident = "a" * 24
+        dash.db.fetch.return_value = [{"id": ident, "title": "Номер заказа", "body": "Пришлите номер заказа."}]
+        dash.db.fetchrow.return_value = {"id": ident}
+
+        async def post(uid=13, account="9", **fields):
+            req = make_mocked_request("POST", "/miniapp/api/quick-replies",
+                                      headers={"Authorization": "tma " + signed(dash.secret, uid)},
+                                      match_info={"action": "quick-replies"})
+            req.json = AsyncMock(return_value={**fields, "account": account})
+            return await dash.api(req)
+
+        assert (await post(uid=70, operation="list")).status == 409
+        assert (await post(account="8", operation="list")).status == 409
+        assert (await post(operation="save", title="x", text=" ")).status == 400
+        assert (await post(operation="save", title="x", text="y" * 1201)).status == 400
+        assert (await post(operation="delete", id="not-a-template")).status == 400
+        dash.db.fetchrow.assert_not_awaited()
+        result = await post(operation="save", title=" Номер  заказа ", text=" Пришлите номер заказа. ")
+        assert result.status == 200 and json.loads(result.text)["templates"][0]["id"] == ident
+        sql, account_id, owner_id, template_id, title, text, limit = dash.db.fetchrow.call_args.args
+        assert (account_id, owner_id, title, text, limit) == (9, 13, "Номер заказа", "Пришлите номер заказа.", 24)
+        assert len(template_id) == 24 and "a.telegram_id=$2" in sql
+        assert (await post(operation="save", id=ident, title="Новый", text="Текст")).status == 200
+        assert (await post(operation="delete", id=ident)).status == 200
+        assert dash.db.fetchrow.call_args.args[1:] == (9, 13, ident)
+        rt.account.send_message.assert_not_called()
+
+    asyncio.run(run())

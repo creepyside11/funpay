@@ -24,6 +24,7 @@ import requests
 from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
+import miniapp_quick_replies as quick_replies
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -553,6 +554,13 @@ class Dashboard:
                            for row in rows]}
 
     async def perform(self, uid, runtime, action, body, *, show_deals=True):
+        if action == "quick-replies":
+            if runtime.telegram_id != uid:
+                raise ControlError("Шаблоны доступны владельцу аккаунта.")
+            try:
+                return await quick_replies.perform(self.db, uid, runtime.account_key, body)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from exc
         if action == "access":
             return await self.manage_access(uid, runtime, body)
         if action == "switch":
@@ -765,7 +773,7 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access}", dashboard.api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies}", dashboard.api)
     app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise}", dashboard.shared_api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)

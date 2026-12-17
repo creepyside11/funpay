@@ -465,7 +465,8 @@
 
   function resetPrivate() {
     listVersion++;
-    for (const modal of [panel, thread, byId("detail"), byId("invite-sheet")]) if (modal.open) modal.close();
+    for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet")]) if (modal.open) modal.close();
+    quickRevision++; quickKey=null; quickData=[]; quickLoaded=false; quickLoading=false; quickError="";
     accessVersion++; accessData = null; accessLoading = false;
     conversation = null;
     chats = []; plugins = [];
@@ -864,6 +865,159 @@
     }, dataMessage([], "Нет подходящих диалогов."));
   }
 
+  const defaultReplies = [
+    { title:"Приветствие", text:"Здравствуйте! Чем могу помочь?" },
+    { title:"Номер заказа", text:"Пришлите, пожалуйста, номер заказа на FunPay." },
+    { title:"Уточнить детали", text:"Расскажите, пожалуйста, подробнее: на каком шаге возникла проблема?" },
+    { title:"Проверю", text:"Спасибо, что написали. Проверю и отвечу здесь." },
+    { title:"Спасибо", text:"Спасибо за покупку! Если будут вопросы, напишите сюда." },
+  ];
+  const quickSheet = byId("quick-sheet"), quickBody = byId("quick-body");
+  let quickData = [], quickKey = null, quickLoaded = false, quickLoading = false, quickError = "", quickRevision = 0;
+  let quickConversation = null, quickScreen = "list", quickQuery = "";
+
+  function insertQuick(text, c) {
+    if (!c || conversation !== c || c.sending || !can("reply")) return;
+    const input = byId("reply"), old = input.value;
+    const separator = old && !/\s$/.test(old) ? "\n" : "";
+    if (old.length + separator.length + text.length > input.maxLength) {
+      const message = "В черновике не хватает места для шаблона.";
+      if (quickSheet.open) {
+        const error = byId("quick-error"); if(error) { error.hidden=false; error.textContent=message; }
+      } else errorAt("chat-error",message);
+      return;
+    }
+    input.value = old + separator + text;
+    if (quickSheet.open) quickSheet.close();
+    input.focus();
+    input.setSelectionRange(input.value.length,input.value.length);
+    byId("feedback").textContent = "Шаблон добавлен в черновик. Сообщение не отправлено.";
+  }
+
+  function drawQuickToolbar(c) {
+    byId("quick-toolbar").hidden = !can("reply");
+    byId("quick-chips").replaceChildren(...[...quickData, ...defaultReplies].slice(0,4)
+      .map(row => button(row.title, () => insertQuick(row.text,c),"quick-chip")));
+  }
+
+  async function loadQuickReplies(force = false) {
+    if (guest || demo || !data.account) return;
+    const key = data.account.key;
+    if (key !== quickKey) {
+      quickData = []; quickKey = key; quickLoaded = false; quickLoading = false; quickError = "";
+    }
+    if (quickLoading || (quickLoaded && !force)) return;
+    quickLoading = true; quickError = "";
+    const revision = quickRevision;
+    try {
+      const state = await api("quick-replies",{operation:"list"});
+      if (key !== quickKey || revision !== quickRevision) return;
+      quickData = state.templates || []; quickLoaded = true;
+      if (conversation) drawQuickToolbar(conversation);
+    } catch (e) { if (key === quickKey && revision === quickRevision) quickError = e.message; }
+    finally {
+      if (key === quickKey) {
+        quickLoading=false;
+        if (quickSheet.open && quickScreen === "list") renderQuickList();
+      }
+    }
+  }
+
+  function renderQuickList() {
+    quickScreen = "list";
+    byId("quick-title").textContent = "Быстрые ответы";
+    const filter = element("input","quick-search");
+    filter.type="search"; filter.placeholder="Поиск по шаблонам"; filter.value=quickQuery;
+    filter.setAttribute("aria-label",filter.placeholder);
+    const top = element("div","quick-sheet-controls");
+    const error = element("p","access-error"); error.id="quick-error"; error.hidden = true; error.setAttribute("role","alert");
+    top.append(element("p","quick-hint","Нажми на шаблон, чтобы добавить его в черновик. Сам он не отправится."),filter,error);
+    if (!guest) {
+      const add = button("Новый шаблон",() => editQuickReply(),"button button-secondary quick-add");
+      add.prepend(icon("plus"));
+      top.append(add);
+    }
+    if (quickLoading) top.append(element("p","quick-hint","Загружаю свои шаблоны…"));
+    else if (quickError) top.append(element("p","quick-hint",quickError),button("Повторить",() => loadQuickReplies(true)));
+    const list = element("div","quick-list");
+    function cards() {
+      list.replaceChildren();
+      const query = filter.value.trim().toLocaleLowerCase("ru");
+      for (const [label, rows] of [["Мои шаблоны",quickData],["Готовые ответы",defaultReplies]]) {
+        const found = rows.filter(row => (row.title+" "+row.text).toLocaleLowerCase("ru").includes(query));
+        if (!found.length) continue;
+        list.append(element("h3","",label));
+        for (const row of found) {
+          const card = element("article","quick-card");
+          const insert = button("",() => insertQuick(row.text,quickConversation),"quick-use");
+          insert.append(element("strong","",row.title),element("span","",row.text));
+          card.append(insert);
+          if (row.id && !guest) {
+            const edit = button("Изменить",() => editQuickReply(row),"quick-edit");
+            edit.setAttribute("aria-label","Изменить «" + row.title + "»");
+            card.append(edit);
+          }
+          list.append(card);
+        }
+      }
+      if (!list.childElementCount) list.append(element("p","empty","Ничего не найдено."));
+    }
+    filter.oninput = () => { quickQuery = filter.value; cards(); };
+    quickBody.replaceChildren(top,list); cards();
+  }
+
+  function editQuickReply(row = null) {
+    if (guest || !quickSheet.open) return;
+    quickScreen = "edit";
+    byId("quick-title").textContent = row ? "Изменить шаблон" : "Новый шаблон";
+    const form = element("form","menu-input quick-form");
+    const title = element("input"), text = element("textarea");
+    title.name="title"; title.required = true; title.maxLength=42; title.value=row?.title || "";
+    text.name="text"; text.required = true; text.maxLength=1200; text.value=row?.text || ""; text.rows=5;
+    const titleLabel = element("label","","Короткое название"); titleLabel.append(title);
+    const textLabel = element("label","","Текст сообщения"); textLabel.append(text);
+    const error=element("p","access-error"); error.hidden=true; error.setAttribute("role","alert");
+    const footer=element("div","quick-form-actions");
+    const back=button("Назад",renderQuickList), save=element("button","button button-primary access-primary","Сохранить");
+    footer.append(back,save);
+    form.append(titleLabel,textLabel,error,footer);
+    const c=quickConversation, key=quickKey;
+    async function change(operation, extra={}) {
+      error.hidden = true;
+      let state;
+      if (demo) {
+        const id=row?.id || "demo-" + String(Date.now());
+        if (operation === "delete") quickData = quickData.filter(t=>t.id!==id);
+        else quickData = [{id,...extra},...quickData.filter(t=>t.id!==id)];
+        state={templates:quickData};
+      } else state=await api("quick-replies",{operation,id:row?.id,...extra});
+      if (key !== quickKey || c !== conversation) return;
+      quickRevision++; quickError = "";
+      quickData=state.templates || []; quickLoaded = true; drawQuickToolbar(c);
+      if (quickSheet.open) renderQuickList();
+    }
+    if (row) footer.append(button("Удалить",async () => {
+      if (!confirm("Удалить шаблон «" + row.title + "»?")) return;
+      try { await change("delete"); } catch(e) { error.hidden=false; error.textContent=e.message; }
+    },"access-revoke"));
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if (save.disabled) return;
+      if (!title.value.trim() || !text.value.trim()) { error.hidden=false; error.textContent="Введите название и текст шаблона."; return; }
+      save.disabled=true;
+      try { await change("save",{title:title.value.trim(),text:text.value.trim()}); }
+      catch(e) { error.hidden=false; error.textContent=e.message; }
+      finally { save.disabled=false; }
+    };
+    quickBody.replaceChildren(form);
+  }
+
+  function openQuickReplies() {
+    if (!conversation || !can("reply") || quickSheet.open) return;
+    quickConversation=conversation; quickQuery=""; renderQuickList(); quickSheet.showModal();
+    if (!quickLoaded && !quickLoading) void loadQuickReplies();
+  }
+
   function openChat(chat) {
     const c = conversation = { chat, messages:new Map(), reviews:new Map(), displayed:false, loading:false, sending:false };
     byId("thread-name").replaceChildren(avatar(chat.name, chat.avatar), element("span", "", chat.name));
@@ -873,6 +1027,9 @@
     byId("messages").replaceChildren(element("p","empty","Загрузка…"));
     errorAt("chat-error");
     thread.showModal();
+    if (!guest && !demo && quickKey !== data.account?.key) quickData=[];
+    drawQuickToolbar(c);
+    void loadQuickReplies();
     return historyPage(c);
   }
 
@@ -1106,7 +1263,13 @@
       } catch(e) { showNotice(e.message); }
     };
     byId("thread-close").onclick = () => thread.close();
-    thread.onclose = () => { conversation = null; byId("messages").replaceChildren(); };
+    thread.onclose = () => {
+      if (quickSheet.open) quickSheet.close();
+      conversation = null; byId("messages").replaceChildren();
+    };
+    byId("quick-open").onclick = openQuickReplies;
+    byId("quick-close").onclick = () => quickSheet.close();
+    quickSheet.onclose = () => { quickConversation=null; quickBody.replaceChildren(); };
     byId("older").onclick = () => historyPage(conversation,true);
     byId("attach").onclick = () => byId("photo").click();
     byId("photo").onchange = e => {
