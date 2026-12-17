@@ -678,7 +678,7 @@ def test_confirmation_draft_rechecks_owner_status_and_age_without_sending():
     account.get_order.return_value = full
     result = confirmation_details(account, ident)
     assert result == {"id":ident, "url":f"https://funpay.com/orders/{ident}/",
-                      "support":"https://funpay.com/support/ticket"}
+                      "support":"https://support.funpay.com/tickets/new"}
     for seller, status in [(account.id, OrderStatuses.CLOSED), (111, OrderStatuses.PAID)]:
         full.seller_id, full.status = seller, status
         with pytest.raises(ControlError):
@@ -700,75 +700,3 @@ def test_confirmation_draft_rechecks_owner_status_and_age_without_sending():
         assert (await submit({"operation":"check","order":"/orders/Test#x"})).status == 400
         assert (await submit({"operation":"list"},owner=77)).status == 409
     asyncio.run(verify())
-
-
-def test_confirmation_email_requires_review_and_deduplicates(monkeypatch):
-    from miniapp_server import support_mail
-
-    async def verify():
-        dash, rt = dashboard()
-        relay = NS(sender="owner@example.com")
-        status = None
-        delivery = []
-        operations = []
-
-        async def existing(db, key, uid, order):
-            assert (key, uid, order) == (9, 13, "TEST123")
-            return {"status": status} if status else None
-
-        async def claim(db, key, uid, order):
-            return True
-
-        async def finish(db, key, uid, order, *, sent):
-            nonlocal status
-            operations.append(sent)
-            status = "sent" if sent else None
-
-        def deliver(settings, content):
-            assert settings is relay
-            delivery.append(content)
-
-        check = Mock(return_value={"id": "TEST123", "url": "https://funpay.com/orders/TEST123/",
-                                   "support": "https://funpay.com/support/ticket"})
-        monkeypatch.setattr("miniapp_server.confirmation_details", check)
-        monkeypatch.setattr(support_mail, "relay", lambda: relay)
-        monkeypatch.setattr(support_mail, "existing", existing)
-        monkeypatch.setattr(support_mail, "claim", claim)
-        monkeypatch.setattr(support_mail, "finish", finish)
-        monkeypatch.setattr(support_mail, "deliver", deliver)
-        body = {"order":"TEST123","evidence":"Передано в чате.","fulfilled":True}
-        preview = await dash.perform(13, rt, "confirmation", dict(body, operation="preview"))
-        assert preview["recipient"] == "a@funpay.com" and "Shop" in preview["text"]
-        assert preview["can_send"] and preview["token"] and not delivery
-        for changes in ({"evidence":"Другой текст"}, {"approved":False}, {"token":"invalid"}):
-            params = dict(body,operation="send",approved=True,token=preview["token"])
-            params.update(changes)
-            with pytest.raises(ControlError):
-                await dash.perform(13, rt, "confirmation", params)
-        assert not delivery
-        check.reset_mock()
-        result = await dash.perform(13, rt, "confirmation", dict(body,operation="send",approved=True,token=preview["token"]))
-        assert result["delivery"] == "sent" and operations == [True]
-        check.assert_called_once_with(rt.account,"TEST123")
-        assert delivery == [{"subject":preview["subject"],"text":preview["text"]}]
-        await dash.perform(13, rt, "confirmation", dict(body,operation="send",approved=True,token=preview["token"]))
-        assert len(delivery) == 1
-        with pytest.raises(ControlError):
-            await dash.perform(70, rt, "confirmation",dict(body,operation="preview"))
-
-    asyncio.run(verify())
-
-
-def test_confirmation_mail_uses_authenticated_tls_and_fixed_recipient(monkeypatch):
-    from miniapp_support_mail import Relay, deliver
-
-    client = Mock()
-    monkeypatch.setattr("miniapp_support_mail.smtplib.SMTP", Mock(return_value=client))
-    mail = {"subject": "Заявка #TEST123", "text": "Описание выполнения.\n"}
-    deliver(Relay("example.com",587,"owner@example.com","test-secret","owner@example.com"),mail)
-    names = [entry[0] for entry in client.mock_calls]
-    assert names == ["ehlo","starttls","ehlo","login","send_message","close"]
-    args = client.send_message.call_args
-    assert args.kwargs["to_addrs"] == ["a@funpay.com"]
-    assert args.args[0]["To"] == "a@funpay.com"
-    assert args.args[0].get_content() == mail["text"]

@@ -26,7 +26,6 @@ from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
 import miniapp_quick_replies as quick_replies
-import miniapp_support_mail as support_mail
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -36,7 +35,7 @@ ASSETS = Path(__file__).with_name("miniapp")
 MOSCOW = timezone(timedelta(hours=3))
 CACHE_SECONDS = 20
 CONFIRMATION_AGE = timedelta(hours=48)
-SUPPORT_TICKET = "https://funpay.com/support/ticket"
+SUPPORT_TICKET = "https://support.funpay.com/tickets/new"
 MAX_REFRESHES = 6
 MAX_CACHED_ACCOUNTS = 64
 SETTINGS = (
@@ -653,56 +652,11 @@ class Dashboard:
                 if not isinstance(cursor, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", cursor):
                     raise ControlError("Неверная страница заказов.")
                 return await asyncio.to_thread(load_confirmation_orders, runtime, cursor)
-            operation = body.get("operation")
-            if operation in ("check", "preview", "send"):
+            if body.get("operation") == "check":
                 order = body.get("order")
                 if not isinstance(order, str) or not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", order):
                     raise ControlError("Неверный номер заказа.")
-                key = runtime.account_key
-                relay = support_mail.relay()
-                existing = await support_mail.existing(self.db, key, uid, order)
-                status = existing["status"] if existing else None
-                if operation == "send" and status:
-                    return {"delivery": "sent" if status == "sent" else "unconfirmed"}
-                if operation in ("check", "send"):
-                    info = await asyncio.to_thread(confirmation_details, account, order)
-                else:
-                    # Only the later send can change anything; show the same canonical text now.
-                    info = {"id": order, "url": f"https://funpay.com/orders/{order}/", "support": SUPPORT_TICKET}
-                extra = {"seller": (account.username or runtime.account_label),
-                         "recipient": support_mail.SUPPORT_INBOX,
-                         "can_send": bool(relay), "delivery": status}
-                if operation == "check":
-                    return {**info, **extra}
-                details = body.get("evidence")
-                if body.get("fulfilled") is not True or not isinstance(details, str) or not 1 <= len(details.strip()) <= 1200:
-                    raise ControlError("Подтверди выполнение и коротко опиши, когда и как выполнен заказ.")
-                content = support_mail.draft(extra["seller"], order, info["url"], details.strip())
-                if operation == "preview":
-                    token = support_mail.preview_token(self.secret, uid, key, order, content)
-                    return {**info, **extra, **content, "token": token}
-                if not relay:
-                    raise ControlError("Почта для отправки не настроена. Пока можно открыть форму FunPay.")
-                if body.get("approved") is not True or not support_mail.matches_preview(
-                    self.secret, uid, key, order, content, body.get("token")
-                ):
-                    raise ControlError("Черновик изменился или устарел. Открой его заново перед отправкой.")
-                if not await support_mail.claim(self.db, key, uid, order):
-                    return {"delivery": "unconfirmed"}
-                try:
-                    await asyncio.to_thread(support_mail.deliver, relay, content)
-                except support_mail.Rejected:
-                    await support_mail.finish(self.db, key, uid, order, sent=False)
-                    raise ControlError("Почтовый сервер не принял сообщение. Проверь настройки отправки.") from None
-                except Exception:
-                    logger.warning("Mini App support mail delivery not confirmed")
-                    return {"delivery": "unconfirmed"}
-                try:
-                    await support_mail.finish(self.db, key, uid, order, sent=True)
-                except Exception:
-                    logger.warning("Mini App support mail accepted but receipt could not be recorded")
-                    return {"delivery": "unconfirmed"}
-                return {"delivery": "sent"}
+                return await asyncio.to_thread(confirmation_details, account, order)
             raise ControlError("Неизвестная операция.")
         if action == "chats":
             chats = await asyncio.to_thread(account.get_chats, True)
