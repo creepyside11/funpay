@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -1687,6 +1687,86 @@ async def _fill_fields(cfg, item, section, schema, previous, reason):
     return _resolve_fields(schema, result.get("params", result), previous)
 
 
+_REFERRAL = re.compile(r"реф+ерал|рефов\b|\bрефы\b|referr?als?|invited friends|приглашени[ея] друзей", re.I)
+_FOLLOWERS = re.compile(r"подписчик|подписк|followers?|subscribers?", re.I)
+
+
+def _type_field(field):
+    if not field["options"] or field["kind"] not in {"select", "radio", "multiple-select"}:
+        return False
+    return bool(re.search(r"тип услуги|вид услуги|категори|service type|category|fields\[(?:service|type|service_type)\]",
+                          field["label"]+" "+field["name"], re.I)
+                or any(_REFERRAL.search(o["label"]) or _FOLLOWERS.search(o["label"]) for o in field["options"]))
+
+
+async def _classify(cfg, item, section, fields, lot):
+    # The style sample and FunPay's preselected value must not bias this decision.
+    if not fields:
+        return {}
+    options = {k: {"label": f["label"], "options": f["options"], "multiple": f.get("multiple", False)}
+               for k, f in fields.items()}
+    source = " ".join(str(item.get(k) or "") for k in ("name", "category"))
+    referral = bool(_REFERRAL.search(source))
+    context = {"service": item, "section": section, "fields": options,
+               "title": lot["fields[summary][ru]"], "description": lot["fields[desc][ru]"]}
+    task = """Выбери тип услуги FunPay по тому, за какой результат платит покупатель.
+Учитывай название, категорию, полное описание панели, требования и текст лота. При противоречии
+приоритет у данных панели. Рефералы, старты бота, подписки, просмотры и реакции — разные услуги.
+Если подписка лишь условие привлечения реферала, выбирай рефералов. Выбирай только из options.
+Верни {"params":{"p1":"value"}} с точными ключами fields и значениями value. Если точной категории нет,
+можно выбрать «Другое» или «Прочее». Если нет подходящего варианта, верни {"skip":true}."""
+    for attempt in range(2):
+        if _stop_bulk.is_set():
+            return {}
+        answer = await _prepare_request("ИИ, тип услуги", _ask, cfg, task, context)
+        if answer.get("skip"):
+            raise ValueError("Не найден подходящий тип услуги FunPay")
+        try:
+            params = answer.get("params", {})
+            result = {}
+            for key, field in fields.items():
+                raw = params.get(key) if isinstance(params, dict) else None
+                if isinstance(raw, list) and len(raw) == 1:
+                    raw = raw[0]
+                if raw is None or not str(raw).strip():
+                    raise ValueError(f"Укажи тип услуги для {key}")
+                value = _option(field, raw)
+                label = next(o["label"] for o in field["options"] if o["value"] == value)
+                if referral and not _REFERRAL.search(label):
+                    if _FOLLOWERS.search(label) or any(_REFERRAL.search(o["label"]) for o in field["options"]):
+                        raise ValueError(f"{key}: рефералы не являются подписчиками. Выбери вариант для рефералов")
+                result[field["name"]] = [value] if field.get("multiple") else value
+            return result
+        except ValueError as exc:
+            if attempt:
+                raise
+            context["correction"] = str(exc)
+
+
+def _amount_error(exc):
+    return any(_field_key(k) == "amount" for k in exc.errors) or bool(
+        re.search(r"неверное количество|invalid (?:amount|quantity)", str(exc.error_message), re.I))
+
+
+def _stock(item, form, rejected=None):
+    control = form["controls"]["amount"]
+    limits = control["constraints"]
+    low = max(item["min"], int(Decimal(limits.get("min") or "1").to_integral_value(rounding=ROUND_CEILING)))
+    high = min(item["max"], int(Decimal(limits.get("max") or item["max"])))
+    length = int(limits.get("maxlength") or 0)
+    if 0 < length < 10:
+        high = min(high, 10**length - 1)
+    if rejected is not None:
+        high = min(high, 1_000_000, max(low, rejected // 10))
+    step = limits.get("step")
+    if step and step != "any" and Decimal(step) >= 1:
+        base = int(Decimal(limits.get("min") or control.get("step_base") or "0"))
+        high -= (high - base) % int(Decimal(step))
+    if high < low or (rejected is not None and high >= rejected):
+        raise ValueError(f"Наличие: нет допустимого количества при минимуме {low} и максимуме {high}")
+    return high
+
+
 async def _prepare(cfg, item, account_lock, correction=None, previous=None):
     from funpay_lot_forms import parse_lot_form, build_lot_payload
     nodes = _nodes(item["network"])
@@ -1712,12 +1792,17 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
     if form["unsupported"] or not form["has_amount"]:
         raise ValueError("Форма FunPay без наличия или с неподдерживаемыми полями")
     schema = _field_schema(form, getattr(correction, "errors", {}))
-    if previous and _EMPTY_FIELD.search(_failure(correction)):
-        chosen = await _fill_fields(cfg, item, nodes[node], schema, previous, _failure(correction))
+    amount_rejected = previous and _amount_error(correction)
+    item = dict(item, max=_stock(item, form, int(previous["amount"]) if amount_rejected else None))
+    types = {k: f for k, f in schema.items() if _type_field(f)}
+    schema = {k: f for k, f in schema.items() if k not in types}
+    if previous and not amount_rejected and _EMPTY_FIELD.search(_failure(correction)):
+        chosen = await _fill_fields(cfg, item, nodes[node], schema, previous, _failure(correction)) if schema else {}
+        chosen.update(await _classify(cfg, item, nodes[node], types, previous))
         chosen.update({name: previous[name] for name in form["controls"] if name in previous
                        and (name in {"price", "amount"} or name.startswith(("fields[summary]", "fields[desc]")))})
         payload = build_lot_payload(form, chosen)
-        if all(payload.get(f["name"]) == previous.get(f["name"]) for f in schema.values()):
+        if all(payload.get(f["name"]) == previous.get(f["name"]) for f in (*schema.values(), *types.values())):
             raise ValueError("Доп. поля не изменились. " + _failure(correction))
         return _publication_payload(payload, node)
     title_sample, desc_sample = _sample_parts(cfg["ai_sample"])
@@ -1737,7 +1822,7 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
 ru и en — копии структуры slots с теми же строковыми ключами, замени только значения.
 Каждый фрагмент должен выполнять ту же роль в строке. Сохрани стиль, язык ru/en, порядок,
 длину, регистр и тон образца. Не добавляй переносы, эмодзи и разделители, они уже в шаблоне.
-В заголовке повтори схему образца. В блоке платформы укажи service.network, затем вид услуги
+Образец задаёт только стиль. Продаваемый результат бери из service. Рефералы не являются подписчиками. В заголовке повтори схему образца. В блоке платформы укажи service.network, затем вид услуги
 с отличительной особенностью, в скобках кратко реальную гарантию. Не пиши ID, коды и команды.
 Учитывай limits с оформлением. Сохрани заголовки разделов, подписи, нумерацию и стиль обращения.
 Гарантия и срок запуска только из service, если неизвестны, так и укажи. Рефилл не равен отсутствию списаний.
@@ -1747,7 +1832,7 @@ ru и en — копии структуры slots с теми же строков
 Если раздел не подходит, верни {"skip":true}.""" + _FIELD_TASK
     data = {"service": item, "section": nodes[node], "fields": schema,
             "example": {"title": title_sample, "desc": desc_sample}, "slots": slots, "limits": limits}
-    if correction:
+    if correction and not amount_rejected:
         data["correction"] = _failure(correction)
         task += " Исправь отмеченные FunPay поля. Для слишком длинного заголовка используй краткие формулировки в каждом блоке."
     answer = None
@@ -1798,6 +1883,11 @@ ru и en — копии структуры slots с теми же строков
         prior = {f["name"]: params.get(k, params.get(f["name"])) for k, f in schema.items()} if isinstance(params, dict) else {}
         extra = await _fill_fields(cfg, item, nodes[node], schema, prior, str(exc))
     chosen.update(extra)
+    if amount_rejected and all(f["name"] in previous and _field_key(f["name"]) not in
+                               {_field_key(k) for k in correction.errors} for f in types.values()):
+        chosen.update({f["name"]: previous[f["name"]] for f in types.values()})
+    else:
+        chosen.update(await _classify(cfg, item, nodes[node], types, chosen))
     return _publication_payload(build_lot_payload(form, chosen), node)
 
 
@@ -1923,7 +2013,7 @@ async def _publish_one(item, payload, pending, known, cache, lock, unresolved):
             SELECT $1::bigint, $2::bigint, $3::bigint, $4::text, $5::integer, $6::integer, $7::boolean
             WHERE NOT EXISTS (SELECT 1 FROM autosmm_lot_rules WHERE telegram_id=$1 AND service_id=$2)
             ON CONFLICT DO NOTHING RETURNING *
-        """, uid, sid, int(payload["node_id"]), marker, item["min"], item["max"],
+        """, uid, sid, int(payload["node_id"]), marker, item["min"], int(payload["amount"]),
             str(item.get("refill")).lower() in {"true", "1", "yes"})
         if not pending:
             return "пропуск"
@@ -1954,6 +2044,8 @@ def _correctable(exc):
     from FunPayAPI.common.exceptions import LotSavingError
     if not isinstance(exc, LotSavingError):
         return False
+    if _amount_error(exc):
+        return True
     # Only regenerate after an explicit content rejection, never an unknown POST result.
     detail = _failure(exc)
     if re.search(r"строк|строч|lines?\b|перенос|цена|price|лимит лотов|слишком часто", detail, re.I):
@@ -1975,6 +2067,29 @@ async def _publish_all(chat, cfg, items):
         details = issues[-3:] + [f"#{sid} · {reason}" for sid, (_, reason) in list(unresolved.items())[-2:]]
         return "\n".join([summary(), stage, *details])
 
+    async def reconcile():
+        global _progress
+        _progress = live("Сверяю созданные лоты с FunPay")
+        await asyncio.sleep(1)
+        for node in {r["node_id"] for r, _ in unresolved.values()}:
+            try:
+                lots = await _inventory(node, cache, lock, refresh=True)
+            except Exception as exc:
+                issues.append("Список лотов: "+_failure(exc))
+                continue
+            for sid, (record, detail) in list(unresolved.items()):
+                if record["node_id"] != node:
+                    continue
+                try:
+                    async with lock:
+                        bound = await _bind_publication(record, lots, check_details=True)
+                    if bound:
+                        counts["привязано"] += 1
+                        counts["на сверке"] -= 1
+                        del unresolved[sid]
+                except Exception as exc:
+                    unresolved[sid] = (record, _failure(exc))
+
     try:
         rules = await _rules()
         known = {title for rule in rules for title in _titles(rule)}
@@ -1993,7 +2108,7 @@ async def _publish_all(chat, cfg, items):
                     tasks[sid] = asyncio.create_task(_prepare(cfg, upcoming, lock))
             sid = item["service"]
             stage = "подготовка"
-            _progress = live(f"#{sid} · подготовка текста и формы" if sid in tasks else f"#{sid} · поиск ранее отправленного лота")
+            _progress = live(f"#{sid} · подготовка текста и выбор типа услуги" if sid in tasks else f"#{sid} · поиск ранее отправленного лота")
             try:
                 payload = await tasks.pop(sid) if sid in tasks else None
                 if _stop_bulk.is_set():
@@ -2007,7 +2122,7 @@ async def _publish_all(chat, cfg, items):
                         raise
                     reason = _failure(rejected)
                     _progress = live(f"#{sid} · исправляю поля после отказа · {reason}")
-                    stage = "исправление формы"
+                    stage = "исправление наличия" if _amount_error(rejected) else "исправление формы"
                     payload = await _prepare(cfg, item, lock, rejected, payload)
                     if not payload:
                         raise
@@ -2030,29 +2145,18 @@ async def _publish_all(chat, cfg, items):
                     logger.warning("AutoSmm: не доставлено уведомление об ошибке")
             # Bound exposure if FunPay is accepting offers but inventory is down.
             if len(unresolved.keys() - pending.keys()) >= 3:
-                _stop_bulk.set()
-                issues.append("Не подтверждены три привязки. Новые публикации приостановлены.")
-                break
+                await reconcile()
+                if len(unresolved.keys() - pending.keys()) >= 3:
+                    await reconcile()
+                    if len(unresolved.keys() - pending.keys()) >= 3:
+                        _stop_bulk.set()
+                        break
         if unresolved:
-            _progress = live("Сверяю созданные лоты с FunPay")
-            await asyncio.sleep(1)
-            for node in {r["node_id"] for r, _ in unresolved.values()}:
-                try:
-                    lots = await _inventory(node, cache, lock, refresh=True)
-                except Exception as exc:
-                    issues.append("Список лотов: "+_failure(exc))
-                    continue
-                for sid, (record, detail) in list(unresolved.items()):
-                    if record["node_id"] != node:
-                        continue
-                    try:
-                        if await _bind_publication(record, lots, check_details=True):
-                            counts["привязано"] += 1
-                            counts["на сверке"] -= 1
-                            del unresolved[sid]
-                    except Exception as exc:
-                        unresolved[sid] = (record, _failure(exc))
+            if len(unresolved.keys() - pending.keys()) < 3:
+                await reconcile()
             if unresolved:
+                if len(unresolved.keys() - pending.keys()) >= 3:
+                    issues.append("После двух сверок не подтверждены три новых лота.")
                 issues.extend(f"#{sid} · {reason}" for sid, (_, reason) in unresolved.items())
                 issues.append("Повторный запуск ищет эти лоты без повторной публикации.")
         _progress = ("Остановлено" if _stop_bulk.is_set() else "Готово")+" · "+summary()

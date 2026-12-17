@@ -303,3 +303,32 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
 
 async def _async_value(value):
     return value
+
+
+def test_referrals_retry_wrong_default_with_lot_context(monkeypatch):
+    field = dict(name="fields[type]", kind="select", label="Тип услуги", value="1",
+                 options=[dict(label="Подписчики", value="1"), dict(label="Рефералы", value="2")])
+    assert plugin._type_field(field)
+    item = dict(name="Telegram рефералы", description="Подписка обязательна")
+    lot = {"fields[summary][ru]": "Рефералы", "fields[desc][ru]": "Старт по ссылке"}
+    calls = []
+
+    async def request(label, func, cfg, task, data):
+        assert data["service"] == item and data["description"] == lot["fields[desc][ru]"]
+        assert "value" not in data["fields"]["p1"]
+        calls.append(data.get("correction"))
+        return {"params": {"p1": str(len(calls))}}
+
+    monkeypatch.setattr(plugin, "_prepare_request", request)
+    result = asyncio.run(plugin._classify({}, item, "Telegram", {"p1": field}, lot))
+    assert result == {"fields[type]": "2"}
+    assert len(calls) == 2 and calls[1]
+
+
+def test_stock_rejection_respects_form_and_minimum():
+    form = {"controls": {"amount": {"constraints": {"max": "9999", "min": "10", "step": "10"}}}}
+    item = {"min": 50, "max": 1000000}
+    assert plugin._stock(item, form) == 9990
+    assert plugin._stock(item, form, 9990) == 990
+    with pytest.raises(ValueError):
+        plugin._stock(item, form, 50)
