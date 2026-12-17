@@ -355,7 +355,13 @@
     try {
       const info = demo ? {id:item.id,url:"",support:""} : await api("confirmation",{operation:"check",order:item.id});
       if (!confirmationSheet.open || data.account?.key !== key) return;
-      const hint = element("p","confirmation-hint","FunPay проверит выполнение по переписке. Проверь, что товар уже передан или услуга выполнена. Само обращение не отправится.");
+      if (info.delivery) {
+        confirmationBody.replaceChildren(element("p","confirmation-hint", info.delivery === "sent"
+          ? "Письмо по этому заказу уже принято почтовым сервером. Ответ поддержки ещё не подтверждён."
+          : "Прошлая отправка не подтверждена. Проверь «Отправленные» перед повторным обращением."));
+        return;
+      }
+      const hint = element("p","confirmation-hint","FunPay проверит выполнение по переписке. Проверь, что товар уже передан или услуга выполнена. Пока ничего не отправлено.");
       const form = element("form","confirmation-form");
       const label = element("label","","Когда и как выполнен заказ?");
       const details = element("textarea");
@@ -368,12 +374,19 @@
       const create = element("button","button button-primary access-primary","Подготовить текст");
       const error = element("p","access-error"); error.hidden=true; error.setAttribute("role","alert");
       form.append(label,ack,create,error);
-      form.onsubmit = event => {
+      form.onsubmit = async event => {
         event.preventDefault();
-        if (!checked.checked || !details.value.trim()) {
+        if (create.disabled) return;
+        const evidence=details.value.trim();
+        if (!checked.checked || !evidence) {
           error.hidden=false; error.textContent="Опиши выполнение и отметь галочку."; return;
         }
-        confirmationDraft(info,details.value.trim());
+        create.disabled=true; error.hidden=true;
+        try {
+          const preview=demo ? info : await api("confirmation",{operation:"preview",order:info.id,evidence,fulfilled:true});
+          if (confirmationSheet.open && data.account?.key === key) confirmationDraft(preview,evidence);
+        } catch(e) { if(confirmationSheet.open){error.hidden=false;error.textContent=e.message;} }
+        finally { create.disabled=false; }
       };
       confirmationBody.replaceChildren(hint,form);
     } catch(e) {
@@ -383,10 +396,10 @@
 
   function confirmationDraft(info, details) {
     byId("confirmation-title").textContent = "Обращение готово";
-    const subject = "Покупатель не подтверждает заказ #" + info.id;
-    const linkLine = info.url ? "\nСсылка: " + info.url : "";
-    const message = "Здравствуйте! Прошу проверить выполнение заказа #" + info.id + " и помочь с подтверждением. Заказ выполнен, но покупатель ещё не подтвердил его." +
-      linkLine + "\n\nКогда и как выполнен заказ:\n" + details + "\n\nСпасибо.";
+    const subject = info.subject || "Покупатель не подтверждает заказ #" + info.id;
+    const message = info.text || "Здравствуйте! Прошу проверить выполнение заказа #" + info.id +
+      " и помочь с подтверждением. Заказ выполнен, но покупатель ещё не подтвердил его." +
+      "\n\nКогда и как выполнен заказ:\n" + details + "\n\nСпасибо.";
     const status = element("p","confirmation-copy"); status.setAttribute("role","status");
     function copy(text,node,message) {
       return async () => {
@@ -405,9 +418,29 @@
       link.href=info.support; link.target="_blank"; link.rel="noopener noreferrer"; link.append(icon("up"));
       actions.append(link);
     }
-    confirmationBody.replaceChildren(element("p","confirmation-hint",demo
-      ? "Демонстрационный черновик, ничего не отправлено."
-      : "Вставь тему и текст в форму FunPay и отправь после проверки. При необходимости приложи скриншоты."),subjectLabel,bodyLabel,actions,status);
+    if (info.can_send && !info.delivery && info.token && info.recipient === "a@funpay.com") {
+      const send = element("button","button button-primary access-primary","Отправить в поддержку");
+      send.type="button";
+      send.onclick=async () => {
+        if(send.disabled || !confirm("Отправить этот черновик в поддержку FunPay на " + info.recipient + "?")) return;
+        send.disabled=true;
+        try {
+          const result=await api("confirmation",{operation:"send",order:info.id,evidence:details,fulfilled:true,
+                                                 token:info.token,approved:true});
+          if(!confirmationSheet.open) return;
+          const accepted=result.delivery==="sent";
+          byId("confirmation-title").textContent=accepted?"Письмо отправлено":"Отправка не подтверждена";
+          confirmationBody.replaceChildren(element("p","confirmation-hint",accepted
+            ? "Почтовый сервер принял письмо к доставке в поддержку FunPay. Это ещё не подтверждение заказа."
+            : "Проверь «Отправленные» перед повторным обращением: бот не будет отправлять письмо повторно."));
+        } catch(e) { if(confirmationSheet.open){status.textContent=e.message;send.disabled=false;} }
+      };
+      actions.prepend(send);
+    }
+    const label=demo ? "Демонстрационный черновик, ничего не отправлено."
+      : info.can_send ? "Проверь письмо перед отправкой в поддержку FunPay (" + info.recipient + ")."
+      : "Прямая отправка появится после подключения почты. Пока можно вставить черновик в форму FunPay.";
+    confirmationBody.replaceChildren(element("p","confirmation-hint",label),subjectLabel,bodyLabel,actions,status);
   }
 
   function orderMatches(order) {

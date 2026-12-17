@@ -854,6 +854,8 @@ class Database:
         await self.execute(sharing_schema)
         from miniapp_quick_replies import DB_SCHEMA as quick_reply_schema
         await self.execute(quick_reply_schema)
+        from miniapp_support_mail import DB_SCHEMA as support_mail_schema
+        await self.execute(support_mail_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
         await self.migrate_legacy_marketplace_accounts()
         await self.seed_official_plugins()
