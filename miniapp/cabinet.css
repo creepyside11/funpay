@@ -1,4 +1,8 @@
 /* Seller cabinet: shared visual layer; behavior and account data stay in app.js. */
+/* The mark includes its own frame; no second outline in the header. */
+.brand .brand-icon { border:0; border-radius:0; }
+.brand strong { font-weight:740; letter-spacing:-.043em; }
+
 :root{--surface-high:#19263a;--surface-low:#111a29;--focus:#a8cdff;--text:#f2f6ff;--muted:#b1c2db;--line:#2c3b52}
 body{background:radial-gradient(ellipse at 82% 0,#15233a 0,transparent 55vh),var(--bg)}
 .workspace{max-width:1340px}
