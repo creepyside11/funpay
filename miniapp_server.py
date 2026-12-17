@@ -201,6 +201,24 @@ def chat_order_id(message):
     return match[1] if match else None
 
 
+def chat_review(review, bot_character=None):
+    """Allowlist the visible, plain-text review fields; never emit hidden reviews."""
+    if review is None or getattr(review, "hidden", True):
+        return None
+
+    def plain_text(value):
+        if not isinstance(value, str):
+            return ""
+        if isinstance(bot_character, str) and bot_character:
+            value = value.removesuffix(bot_character)
+        return value.strip()
+
+    stars = review.stars
+    rating = stars if type(stars) is int and 1 <= stars <= 5 else None
+    comment, reply = plain_text(review.text), plain_text(review.reply)
+    return {"rating": rating, "comment": comment, "reply": reply} if rating or comment or reply else None
+
+
 def chat_deals(account, chat_id, messages, after=None):
     """Enrich only trusted FunPay notices in this conversation, in one bounded request."""
     references = {}
@@ -214,25 +232,29 @@ def chat_deals(account, chat_id, messages, after=None):
         return {}
     try:
         # Keep the existing chat usable if order details are unavailable.
-        orders = account.get_orders_by_ids(*wanted, include_review=False)
+        orders = account.get_orders_by_ids(*wanted, include_review=True)
     except Exception as exc:
         logger.info("Mini App chat order enrichment unavailable (%s)", type(exc).__name__)
         return {}
-    people = {str(m.author_id) for m in messages if m.author_id not in (0, account.id)}
-    people.update(str(peer) for m in messages if (peer := getattr(m, "interlocutor_id", None))
-                  and peer != account.id)
+    owner = str(account.id)
+    peers = {str(peer) for m in messages if (peer := getattr(m, "interlocutor_id", None))
+             and str(peer) != owner}
+    if not peers:
+        # Some history responses only provide message authors. A single
+        # non-system author can identify the other participant, not a crowd.
+        peers = {str(m.author_id) for m in messages if str(m.author_id) not in ("0", owner)}
     result = {}
     for message_id, key in references.items():
         order = orders.get(key)
         if not order:
             continue
         members = {str(order.buyer_id), str(order.seller_id)}
-        owner = str(account.id)
         expected = "users-" + "-".join(sorted(members, key=int))
         same_chat = (str(order.chat_id) == str(chat_id)
-                     or (str(order.chat_id) == expected and bool((members - {owner}) & people)))
+                     or (str(order.chat_id) == expected and len(peers) == 1 and members - {owner} == peers))
         if owner in members and same_chat and math.isfinite(order.sum):
-            result[message_id] = {"id": key, "price": order.sum, "currency": order.currency.name}
+            review = chat_review(getattr(order, "review", None), getattr(account, "bot_character", None))
+            result[message_id] = {"id": key, "price": order.sum, "currency": order.currency.name, "review": review}
     return result
 
 

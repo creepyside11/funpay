@@ -298,23 +298,41 @@ def test_chat_avatars_and_deals_stay_scoped_to_the_conversation():
         chat = (await dash.perform(13, rt, "chats", {}))["chats"][0]
         assert chat["avatar"] == "https://funpay.com/file/avatar/user.jpg"
         acc.get_chat_history.return_value = [
-            NS(id=5, author_id=1, author="Alice", text="Подделка #FORGED", image_link=None),
+            NS(id=5, author_id=1, author="Alice", interlocutor_id=1, text="Подделка #FORGED", image_link=None),
             NS(id=6, author_id=0, author="FunPay", text="Заказ #PAID123", image_link=None),
             NS(id=7, author_id=0, author="FunPay", text="Заказ #OTHER123", image_link=None),
         ]
         acc.get_orders_by_ids.return_value = {
             "PAID123": NS(chat_id="users-1-8", buyer_id=1, seller_id=8, sum=149.95,
-                          currency=NS(name="RUB"), order_secrets=["must not disclose"]),
+                          currency=NS(name="RUB"), order_secrets=["must not disclose"],
+                          review=NS(stars=4, text="<b>Спасибо</b>", reply="Рады помочь", hidden=False)),
             "OTHER123": NS(chat_id="users-3-8", buyer_id=3, seller_id=8, sum=999,
-                           currency=NS(name="EUR")),
+                           currency=NS(name="EUR"),
+                           review=NS(stars=5, text="cross-chat review", reply=None, hidden=False)),
         }
         messages = (await dash.perform(13, rt, "history", {"chat": "91"}))["messages"]
         assert "deal" not in messages[0] and "deal" not in messages[2]
-        assert messages[1]["deal"] == {"id": "PAID123", "price": 149.95, "currency": "RUB"}
+        assert messages[1]["deal"] == {"id": "PAID123", "price": 149.95, "currency": "RUB",
+                                       "review": {"rating": 4, "comment": "<b>Спасибо</b>", "reply": "Рады помочь"}}
         assert "must not disclose" not in str(messages)
-        acc.get_orders_by_ids.assert_called_once_with("OTHER123", "PAID123", include_review=False)
+        assert "cross-chat review" not in str(messages)
+        acc.get_orders_by_ids.assert_called_once_with("OTHER123", "PAID123", include_review=True)
         await dash.perform(13, rt, "history", {"chat": "91", "after": "7"})
         assert acc.get_orders_by_ids.call_count == 1
+
+        # A new trusted review/reply notice refreshes the same deal. A
+        # subsequently hidden/deleted review clears the existing card.
+        acc.get_chat_history.return_value.append(
+            NS(id=8, author_id=0, author="FunPay", text="Продавец ответил на отзыв к заказу #PAID123", image_link=None)
+        )
+        acc.get_orders_by_ids.return_value["PAID123"].review.reply = "Новый ответ"
+        fresh = await dash.perform(13, rt, "history", {"chat": "91", "after": "7"})
+        assert fresh["messages"][-1]["deal"]["review"]["reply"] == "Новый ответ"
+        acc.get_orders_by_ids.assert_called_with("PAID123", include_review=True)
+        acc.get_orders_by_ids.return_value["PAID123"].review.hidden = True
+        fresh = await dash.perform(13, rt, "history", {"chat": "91", "after": "7"})
+        assert fresh["messages"][-1]["deal"]["review"] is None
+        assert "Новый ответ" not in str(fresh)
     asyncio.run(run())
 
 
@@ -413,7 +431,22 @@ def test_shared_api_permissions_session_and_account_isolation(monkeypatch):
         assert snap["account"]["active_sales"] == 1 and snap["settings"] == {}
         assert "accounts" not in snap
         assert (await post("chats")).status == 200
-        assert (await post("history", chat="91")).status == 200
+        owner.account.get_chat_history.return_value.append(
+            NS(id=7, author_id=0, author="FunPay", text="Заказ #TEST1", image_link=None)
+        )
+        owner.account.get_orders_by_ids.return_value = {
+            "TEST1": NS(chat_id=91, seller_id=8, buyer_id=5, sum=20, currency=Currency.RUB,
+                        review=NS(stars=5, text="buyer comment", reply="seller reply", hidden=False))
+        }
+        history = await post("history", chat="91")
+        assert history.status == 200
+        assert json.loads(history.text)["messages"][-1]["deal"]["review"]["reply"] == "seller reply"
+        access["permissions"].remove("orders")
+        history = await post("history", chat="91")
+        assert history.status == 200
+        assert "review" not in history.text and "seller reply" not in history.text
+        owner.account.get_orders_by_ids.assert_called_once()
+        access["permissions"].append("orders")
         for action in ("send", "image", "lot", "raise", "settings", "access", "switch", "plugins"):
             assert (await post(action, chat="91", lot="3", confirm=True)).status == 403
         owner.account.send_message.assert_not_called()
@@ -474,4 +507,99 @@ def test_owner_issues_scoped_invite_without_storing_plaintext(monkeypatch):
         await sharing.redeem(dash.db, 70, token)
         sql, guest, hashed = dash.db.fetchrow.call_args.args
         assert guest == 70 and hashed == encoded and "token_hash=NULL" in sql and "g.guest_id IS NULL" in sql
+    asyncio.run(run())
+
+
+def test_miniapp_delivery_paginates_binds_stock_to_lot_and_does_not_disclose_it():
+    from FunPayAPI.common.enums import SubCategoryTypes
+
+    async def run():
+        dash, rt = dashboard()
+        subtype = NS(type=SubCategoryTypes.COMMON)
+        lots = [NS(id=i, description=f"Лот {i}", subcategory=subtype) for i in range(1, 44)]
+        rt.account.get_user.return_value.get_lots.side_effect = lambda: list(lots)
+        existing = dict(id=19, lot_id=43, lot_title="Лот 43", response="Ваш товар: $product",
+                        enabled=False, products=["EXISTING-STOCK-SECRET"],
+                        disable_auto_restore=False, disable_auto_disable=False)
+        foreign = dict(existing, id=91, lot_id=900, lot_title="Другой аккаунт")
+        dash.db.list_delivery_rules.return_value = [existing, foreign]
+        dash.db.get_delivery_rule.side_effect = lambda uid, key: {19: existing, 91: foreign}.get(key) if uid == 13 else None
+
+        def add(uid, key, items):
+            assert (uid, key) == (13, 19)
+            existing["products"].extend(items)
+
+        dash.db.add_delivery_products.side_effect = add
+        dash.db.save_delivery_rule.return_value = existing
+
+        async def post(payload, ok=True):
+            req = make_mocked_request("POST", "/miniapp/api/menu",
+                                      headers={"Authorization": "tma " + signed(dash.secret)},
+                                      match_info={"action": "menu"})
+            req.json = AsyncMock(return_value=dict(account="9", **payload))
+            response = await dash.api(req)
+            assert response.status == (200 if ok else 400), response.text
+            assert "STOCK-SECRET" not in response.text
+            return json.loads(response.text)
+
+        async def click(menu, label):
+            item = next(item for block in menu["blocks"] for row in block["rows"]
+                        for item in row if label in item["label"])
+            return await post({"step": menu["step"], "button": item["id"]})
+
+        menu = await post({"tool": "delivery"})
+        assert "Другой аккаунт" not in str(menu)
+        picker = await click(menu, "Добавить из лотов")
+        picker = await click(picker, "Дальше")
+        selection = await click(picker, "#43")
+        assert selection["input_kind"] == "delivery_template" and "Лот 43" in str(selection)
+        rule = await post({"step": selection["step"], "text": "Ваш товар: $product"})
+        dash.db.save_delivery_rule.assert_awaited_once_with(13, 43, "Лот 43", "Ваш товар: $product")
+        edit = await click(rule, "Изменить шаблон")
+        assert edit["input_value"] == "Ваш товар: $product"
+        rule = await post({"step": edit["step"], "text": "Ваш товар: $product"})
+        stock = await click(rule, "Добавить товары")
+        assert stock["input_kind"] == "private-multiline" and "#43" in str(stock) and "input_value" not in stock
+        result = await post({"step": stock["step"], "text": "NEW-STOCK-SECRET\nДругой"})
+        dash.db.add_delivery_products.assert_awaited_once_with(13, 19, ["NEW-STOCK-SECRET", "Другой"])
+        stock = await click(result, "Добавить товары")
+        lots.pop()
+        await post({"step": stock["step"], "text": "STALE-STOCK-SECRET"}, ok=False)
+        dash.db.add_delivery_products.assert_awaited_once()
+    asyncio.run(run())
+
+
+def test_miniapp_review_settings_edit_all_ratings_and_preview_without_sending():
+    async def run():
+        dash, rt = dashboard()
+        data = await dash.db.get_user(13)
+        for star in range(1, 6):
+            data[f"review_reply_{star}"] = f"Шаблон {star}"
+
+        def save(uid, star, template):
+            assert uid == 13
+            data[f"review_reply_{star}"] = template
+
+        dash.db.set_review_reply.side_effect = save
+
+        async def click(menu, label):
+            item = next(item for block in menu["blocks"] for row in block["rows"]
+                        for item in row if item["label"] == label)
+            return await dash.controls.menu(13, rt, {"step": menu["step"], "button": item["id"]})
+
+        current = await dash.controls.menu(13, rt, {"tool": "review_replies"})
+        for star in range(1, 6):
+            prompt = await click(current, f"{'⭐' * star} {star}")
+            assert prompt["input_kind"] == "review_template" and prompt["input_value"] == f"Шаблон {star}"
+            if star == 1:
+                prompt = await dash.controls.menu(13, rt, {"step": prompt["step"], "text": "x" * 1000})
+                assert prompt["prompt"] and dash.db.set_review_reply.await_count == 0
+            current = await dash.controls.menu(13, rt, {"step": prompt["step"], "text": f"Ответ {star}: $stars"})
+        assert dash.db.set_review_reply.await_count == 5
+        preview_selector = await click(current, "🧪 Проверить шаблон")
+        preview = await click(preview_selector, "⭐⭐⭐⭐⭐ 5")
+        assert "Ответ 5: 5" in str(preview)
+        rt.account.send_review.assert_not_called()
+        with pytest.raises(ControlError, match="владельцу"):
+            await dash.controls.menu(70, rt, {"tool": "review_replies"}, ("a" * 24, frozenset({"orders", "chats"})))
     asyncio.run(run())

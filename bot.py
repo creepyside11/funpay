@@ -25,7 +25,9 @@ import certifi
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
+
+import funpay_chat_notifications as chat_outbox
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -850,6 +852,7 @@ class Database:
         )
         from miniapp_sharing import DB_SCHEMA as sharing_schema
         await self.execute(sharing_schema)
+        await self.execute(chat_outbox.DB_SCHEMA)
         await self.migrate_legacy_marketplace_accounts()
         await self.seed_official_plugins()
         await self.seed_official_playerok_plugins()
@@ -1905,8 +1908,7 @@ class Database:
             INSERT INTO funpay_delivery_rules (telegram_id, lot_id, lot_title, response)
             VALUES ($1, $2, $3, $4)
             ON CONFLICT (telegram_id, lot_id) DO UPDATE
-                SET lot_title=EXCLUDED.lot_title, response=EXCLUDED.response,
-                    enabled=TRUE, updated_at=NOW()
+                SET lot_title=EXCLUDED.lot_title, response=EXCLUDED.response, updated_at=NOW()
             RETURNING *
             """,
             telegram_id,
@@ -3119,6 +3121,7 @@ class AccountRuntime:
     stop_event: threading.Event = field(default_factory=threading.Event)
     tasks: list[asyncio.Task[Any]] = field(default_factory=list)
     background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    chat_notification_wake: asyncio.Event = field(default_factory=asyncio.Event)
     raise_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_raise_at: datetime | None = None
     next_raise_at: float = 0
@@ -3828,6 +3831,7 @@ class RuntimeManager:
             asyncio.create_task(asyncio.to_thread(runner.loop, runtime.stop_event)),
             asyncio.create_task(asyncio.to_thread(self._listen, runtime)),
             asyncio.create_task(self._auto_raise_loop(runtime)),
+            asyncio.create_task(self._chat_notification_loop(runtime)),
         ]
         logger.info(
             "FunPay runtime запущен: telegram=%s account=%s funpay=%s",
@@ -3969,6 +3973,7 @@ class RuntimeManager:
             self.runtimes.pop(runtime.telegram_id, None)
             await self.plugins.stop_runtime(runtime.telegram_id)
         runtime.stop_event.set()
+        runtime.chat_notification_wake.set()
         for task in runtime.background_tasks:
             task.cancel()
         try:
@@ -4049,7 +4054,7 @@ class RuntimeManager:
     def get_playerok(self, telegram_id: int) -> PlayerokRuntime | None:
         return self.playerok_runtimes.get(telegram_id)
 
-    async def safe_notify(
+    def _notification_body(
         self,
         telegram_id: int,
         text: str,
@@ -4058,8 +4063,7 @@ class RuntimeManager:
         account_runtime: AccountRuntime | PlayerokRuntime | None = None,
         account_name: str | None = None,
         account_external_id: str | int | None = None,
-        **kwargs: Any,
-    ) -> None:
+    ) -> str:
         label = "🟣 <b>FunPay</b>" if marketplace == "funpay" else "🔵 <b>Playerok</b>"
         if account_runtime is None:
             account_runtime = (
@@ -4079,7 +4083,23 @@ class RuntimeManager:
                 f"<b>{html.escape(str(account_name or '—'))}</b>"
                 f" · <code>{html.escape(str(account_external_id or '—'))}</code>"
             )
-        body = f"{label}{account_line}\n{text}"
+        return f"{label}{account_line}\n{text}"
+
+    async def safe_notify(
+        self,
+        telegram_id: int,
+        text: str,
+        *,
+        marketplace: str = "funpay",
+        account_runtime: AccountRuntime | PlayerokRuntime | None = None,
+        account_name: str | None = None,
+        account_external_id: str | int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        body = self._notification_body(
+            telegram_id, text, marketplace=marketplace, account_runtime=account_runtime,
+            account_name=account_name, account_external_id=account_external_id,
+        )
         try:
             await self.bot.send_message(telegram_id, body, **kwargs)
         except Exception:
@@ -4406,12 +4426,69 @@ class RuntimeManager:
                 account_runtime=runtime,
             )
 
+    def _chat_notification_buttons(self, runtime: AccountRuntime, chat_id: str) -> InlineKeyboardMarkup:
+        if self.get(runtime.telegram_id) is not runtime:
+            return keyboard([[("🔄 Переключиться на аккаунт", f"account_select:funpay:{runtime.account_key}")]])
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{chat_id}"),
+                InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{chat_id}:0"),
+            ],
+            [InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/chat/?node={chat_id}")],
+        ])
+
+    async def _deliver_chat_notification(self, runtime: AccountRuntime) -> bool:
+        item = await self.db.fetchrow(chat_outbox.CLAIM, runtime.account_key, runtime.telegram_id)
+        if not item:
+            return False
+        destination = item["destination"]
+        retry = None
+        try:
+            kwargs = {"reply_markup": self._chat_notification_buttons(runtime, item["chat_node"])} \
+                if destination == runtime.telegram_id else {}
+            await asyncio.wait_for(
+                self.bot.send_message(destination, self.secrets.decrypt(item["body"]), **kwargs), timeout=20
+            )
+        except TelegramRetryAfter as exc:
+            retry = min(max(int(exc.retry_after), 1) + 1, 24 * 3600)
+        except (TelegramNetworkError, TelegramServerError, TimeoutError):
+            retry = min(5 * 2 ** (item["attempts"] - 1), 300)
+        except Exception as exc:
+            logger.warning("Telegram не принял уведомление чата (%s)", type(exc).__name__)
+        await self.db.execute(
+            chat_outbox.FINISH, runtime.account_key, item["chat_node"], item["message_id"],
+            destination, item["attempts"], retry,
+        )
+        return True
+
+    async def _chat_notification_loop(self, runtime: AccountRuntime) -> None:
+        prune_at = 0.0
+        while not runtime.stop_event.is_set():
+            runtime.chat_notification_wake.clear()
+            try:
+                now = asyncio.get_running_loop().time()
+                if now >= prune_at:
+                    await self.db.execute(chat_outbox.PRUNE, runtime.account_key)
+                    prune_at = now + 3600
+                await self.db.execute(chat_outbox.DISCARD_DISABLED, runtime.account_key, runtime.telegram_id)
+                for _ in range(10):
+                    if runtime.stop_event.is_set() or not await self._deliver_chat_notification(runtime):
+                        break
+            except Exception:
+                logger.warning("Очередь уведомлений FunPay временно недоступна", exc_info=True)
+            if runtime.stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(runtime.chat_notification_wake.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
     async def handle_event(self, runtime: AccountRuntime, event: Any) -> None:
         row = await self.db.get_user(runtime.telegram_id)
         if not row or runtime.stop_event.is_set():
             return
         active = self.get(runtime.telegram_id) is runtime
-        if active:
+        if active and not isinstance(event, events.NewMessageEvent):
             await self.plugins.dispatch_event(runtime.telegram_id, event)
         if isinstance(event, events.NewMessageEvent):
             message = event.message
@@ -4423,6 +4500,8 @@ class RuntimeManager:
                 types.MessageTypes.FEEDBACK_ANSWER_CHANGED,
                 types.MessageTypes.FEEDBACK_ANSWER_DELETED,
             }
+            if active and message.type in review_types:
+                await self.plugins.dispatch_event(runtime.telegram_id, event)
             if message.type in review_types:
                 if message.type in {
                     types.MessageTypes.NEW_FEEDBACK,
@@ -4437,34 +4516,41 @@ class RuntimeManager:
                 and not message.by_vertex
             )
             if not incoming:
+                if active:
+                    await self.plugins.dispatch_event(runtime.telegram_id, event)
                 return
             chat_id = str(message.chat_id)
             chat_name = html.escape(message.chat_name or "Неизвестный пользователь")
             body = html.escape(clipped(message.text or "[изображение]", 1200))
             if row["notify_messages"]:
-                message_buttons = (
-                    InlineKeyboardMarkup(inline_keyboard=[
-                        [
-                            InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{chat_id}"),
-                            InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{chat_id}:0"),
-                        ],
-                        [InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/chat/?node={chat_id}")],
-                    ])
-                    if active
-                    else keyboard([[(
-                        "🔄 Переключиться на аккаунт",
-                        f"account_select:funpay:{runtime.account_key}",
-                    )]])
-                )
-                await self.safe_notify(
-                    runtime.telegram_id,
+                text = (
                     "💬 <b>Новое сообщение</b>\n\n"
                     f"👤 От: <b>{chat_name}</b>\n"
                     f"🆔 Чат: <code>{html.escape(chat_id)}</code>\n\n"
-                    f"<code>{body}</code>",
-                    account_runtime=runtime,
-                    reply_markup=message_buttons,
+                    f"<code>{body}</code>"
                 )
+                if runtime.account_key and type(message.id) is int and message.id > 0:
+                    try:
+                        await self.db.execute(
+                            chat_outbox.ENQUEUE, runtime.account_key, runtime.telegram_id,
+                            chat_id, message.id,
+                            self.secrets.encrypt(self._notification_body(
+                                runtime.telegram_id, text, account_runtime=runtime,
+                            )),
+                        )
+                    except Exception as exc:
+                        # Keep plugin hooks and auto-replies working. Do not send
+                        # directly: an ambiguous write may already have committed.
+                        logger.warning("Не удалось поставить уведомление чата в очередь (%s)", type(exc).__name__)
+                    finally:
+                        runtime.chat_notification_wake.set()
+                else:
+                    await self.safe_notify(
+                        runtime.telegram_id, text, account_runtime=runtime,
+                        reply_markup=self._chat_notification_buttons(runtime, chat_id),
+                    )
+            if active:
+                await self.plugins.dispatch_event(runtime.telegram_id, event)
             if (
                 (message.text or "").strip().casefold() == "#status"
                 and active
@@ -7801,18 +7887,30 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await callback.answer("Чат удалён")
         await show_notification_targets(callback.message, callback.from_user.id)
 
-    async def show_delivery(target: Message, user_id: int) -> None:
+    async def show_delivery(target: Message, user_id: int, page: int = 0) -> None:
         if not await require_runtime(target, user_id):
             return
         row = await db.get_user(user_id)
         rules = await db.list_delivery_rules(user_id)
+        panel = target.bot
+        miniapp = getattr(panel, "miniapp_owner", False) is True
+        if miniapp and panel.flow.delivery_lots is not None:
+            owned = {int(lot.id) for lot in panel.flow.delivery_lots}
+            rules = [rule for rule in rules if int(rule["lot_id"]) in owned]
+        page_size = 30
+        page = min(page, max((len(rules) - 1) // page_size, 0))
         rows = [
             [(
                 f"{'✅' if rule['enabled'] else '❌'} {clipped(rule['lot_title'], 28)} · {len(rule['products'])}",
                 f"delivery_rule:{rule['id']}",
             )]
-            for rule in rules[:30]
+            for rule in rules[page * page_size:(page + 1) * page_size]
         ]
+        if miniapp and (page or (page + 1) * page_size < len(rules)):
+            rows.append(
+                ([("← Назад", f"delivery_rules:{page - 1}")] if page else [])
+                + ([("Дальше →", f"delivery_rules:{page + 1}")] if (page + 1) * page_size < len(rules) else [])
+            )
         rows.extend([
             [("➕ Добавить из лотов", "delivery_add")],
             [(f"{'🟢' if row['auto_delivery_enabled'] else '🔴'} Автовыдача", "toggle:auto_delivery_enabled")],
@@ -7825,6 +7923,8 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await target.answer(
             "📤 <b>Автовыдача Cardinal</b>\n\n"
             f"Правил: <b>{len(rules)}</b>. Число справа — остаток товара на складе.\n"
+            + ("Здесь показаны правила выбранного аккаунта. Общие переключатели действуют для всех ваших аккаунтов.\n\n" if miniapp else "")
+            +
             "• Без <code>$product</code> в шаблоне выдача работает как <b>вечный/многоразовый автоответ</b>.\n"
             "• При наличии <code>$product</code> выдаются уникальные строки из склада (по 1 строке на единицу товара).\n\n"
             "<b>Доступные переменные шаблона:</b>\n"
@@ -7842,7 +7942,12 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         await callback.answer()
         await show_delivery(callback.message, callback.from_user.id)
 
-    @router.callback_query(F.data == "delivery_add")
+    @router.callback_query(F.data.regexp(r"^delivery_rules:[0-9]{1,6}$"))
+    async def delivery_rules_page(callback: CallbackQuery) -> None:
+        await callback.answer()
+        await show_delivery(callback.message, callback.from_user.id, int(callback.data.split(":", 1)[1]))
+
+    @router.callback_query(F.data.regexp(r"^delivery_add(?::[0-9]{1,6})?$"))
     async def delivery_add(callback: CallbackQuery) -> None:
         runtime = await require_runtime(callback.message, callback.from_user.id)
         if not runtime:
@@ -7850,23 +7955,35 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             return
         await callback.answer("Получаю лоты…")
         try:
-            profile = await asyncio.to_thread(runtime.account.get_user, runtime.account.id)
-            lots = [
-                lot
-                for lot in profile.get_lots()
-                if lot.subcategory.type is types.SubCategoryTypes.COMMON and lot.description
-            ]
+            panel = callback.bot
+            miniapp = getattr(panel, "miniapp_owner", False) is True
+            if miniapp and panel.flow.delivery_lots is not None:
+                lots = panel.flow.delivery_lots
+            else:
+                profile = await asyncio.to_thread(runtime.account.get_user, runtime.account.id)
+                lots = [lot for lot in await asyncio.to_thread(profile.get_lots)
+                        if lot.subcategory.type is types.SubCategoryTypes.COMMON and lot.description]
         except Exception:
             logger.exception("Не загружены лоты для автовыдачи")
             await callback.message.answer("❌ FunPay не отдал список обычных лотов.")
             return
+        page_size = 40
+        page = int(callback.data.split(":", 1)[1]) if miniapp and ":" in callback.data else 0
+        page = min(page, max((len(lots) - 1) // page_size, 0))
         rows = [
-            [(clipped(lot.description, 35), f"delivery_pick:{lot.id}")]
-            for lot in lots[:40]
+            [(f"{clipped(lot.description, 54)} · #{lot.id}" if miniapp else clipped(lot.description, 35),
+              f"delivery_pick:{lot.id}")]
+            for lot in lots[page * page_size:(page + 1) * page_size]
         ]
+        if miniapp and (page or (page + 1) * page_size < len(lots)):
+            rows.append(
+                ([("← Назад", f"delivery_add:{page - 1}")] if page else [])
+                + ([("Дальше →", f"delivery_add:{page + 1}")] if (page + 1) * page_size < len(lots) else [])
+            )
         rows.append([("⬅️ Автовыдача", "delivery")])
         await callback.message.answer(
-            "Выберите лот. Показаны первые 40 обычных лотов:",
+            f"Выберите обычный лот из этого аккаунта · всего {len(lots)}" if miniapp
+            else "Выберите лот. Показаны первые 40 обычных лотов:",
             reply_markup=keyboard(rows),
         )
 
@@ -7882,10 +7999,14 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             await callback.answer()
             return
         try:
-            lot = await resolve_funpay_lot(runtime, lot_id)
+            panel = callback.bot
+            if getattr(panel, "miniapp_owner", False) is True and panel.flow.delivery_lots is not None:
+                lot = next((item for item in panel.flow.delivery_lots if int(item.id) == lot_id), None)
+            else:
+                lot = await resolve_funpay_lot(runtime, lot_id)
         except Exception:  # noqa: BLE001 - stale lots can fail in several FunPay API layers.
             lot = None
-        if not lot or not lot.description:
+        if not lot or not lot.description or lot.subcategory.type is not types.SubCategoryTypes.COMMON:
             await callback.answer("Лот больше не найден", show_alert=True)
             return
         await callback.answer()
@@ -7941,7 +8062,8 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             await target.answer("Правило не найдено.")
             return
         stock = list(rule["products"] or [])
-        preview = "\n".join(f"• {html.escape(clipped(item, 100))}" for item in stock[:5])
+        miniapp = getattr(target.bot, "miniapp_owner", False) is True
+        preview = "" if miniapp else "\n".join(f"• {html.escape(clipped(item, 100))}" for item in stock[:5])
         await target.answer(
             f"📦 <b>{html.escape(clipped(rule['lot_title'], 1000))}</b>\n\n"
             f"Лот ID: <code>{rule['lot_id']}</code>\n"
@@ -7977,16 +8099,20 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
     @router.callback_query(F.data.startswith("delivery_stock:"))
     async def delivery_stock(callback: CallbackQuery, state: FSMContext) -> None:
         rule_id = int(callback.data.split(":", 1)[1])
-        if not await db.get_delivery_rule(callback.from_user.id, rule_id):
+        rule = await db.get_delivery_rule(callback.from_user.id, rule_id)
+        if not rule:
             await callback.answer("Правило не найдено", show_alert=True)
             return
         await callback.answer()
         await state.clear()
         await state.set_state(DeliveryRuleState.products)
         await state.update_data(delivery_rule_id=rule_id)
+        miniapp = getattr(callback.bot, "miniapp_owner", False) is True
         await callback.message.answer(
-            "Отправьте товары текстом: один товар или ключ на строку. До 500 строк за раз. "
-            "Последовательность сохраняется. Для отмены: /cancel"
+            (f"Склад лота #{rule['lot_id']}: {html.escape(clipped(rule['lot_title'], 170))}\n\n" if miniapp else "")
+            + "Отправьте товары текстом: один товар или ключ на строку. До 500 строк за раз. "
+            + ("Строки будут скрыты после сохранения." if miniapp
+               else "Последовательность сохраняется. Для отмены: /cancel")
         )
 
     @router.callback_query(F.data.startswith("delivery_edit:"))
@@ -8014,6 +8140,10 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             return
         data = await state.get_data()
         rule_id = int(data.get("delivery_rule_id") or 0)
+        if not await db.get_delivery_rule(message.from_user.id, rule_id):
+            await state.clear()
+            await message.answer("Правило больше не найдено. Товары не добавлены.")
+            return
         await db.add_delivery_products(message.from_user.id, rule_id, products)
         await state.clear()
         await message.answer(f"✅ Добавлено товаров: <b>{len(products)}</b>.")
@@ -8468,6 +8598,10 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
 
     @router.message(AutoReplyState.review_text, F.text)
     async def save_review_template(message: Message, state: FSMContext) -> None:
+        if (getattr(message.bot, "miniapp_owner", False) is True
+                and (len(message.text) > 999 or len(message.text.splitlines()) > 10)):
+            await message.answer("Шаблон должен содержать не больше 999 символов и 10 строк.")
+            return
         value = normalize_review_reply(message.text)
         if not value:
             await message.answer("Шаблон не может быть пустым.")

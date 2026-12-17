@@ -60,6 +60,7 @@ class Flow:
     prompt: bool = False
     expires: float = 0
     delegation: tuple[str, frozenset[str]] | None = None
+    delivery_lots: list[Any] | None = None
 
 
 def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
@@ -85,6 +86,7 @@ class PanelBot(Bot):
         super().__init__("1:offline")
         self.uid = uid
         self.flow = flow
+        self.miniapp_owner = not flow.delegation
         self.delegated_uid = uid if flow.delegation else None
         self.delegated_runtime = flow.runtime if flow.delegation else None
         self.blocks = []
@@ -181,6 +183,12 @@ class Controls:
         self.flows.pop(uid, None)
         return {"plugins": self.catalog(uid)}
 
+    @staticmethod
+    def delivery_lots(runtime):
+        profile = runtime.account.get_user(runtime.account.id)
+        return [lot for lot in profile.get_lots()
+                if lot.subcategory.type is bot.types.SubCategoryTypes.COMMON and lot.description]
+
     async def menu(self, uid, runtime, body, delegation=None):
         now = time.monotonic()
         for owner in list(self.flows):
@@ -189,6 +197,7 @@ class Controls:
         tool = body.get("tool")
         active = None if delegation else self.manager.plugins.runtimes.get(uid)
         text = None
+        key = None
         if tool is not None:
             if not isinstance(tool, str):
                 raise ControlError("Неверный раздел.")
@@ -224,7 +233,11 @@ class Controls:
             index = body.get("button")
             if type(index) is int and 0 <= index < len(flow.buttons):
                 key = flow.buttons[index]
-            elif flow.prompt and isinstance(body.get("text"), str) and 0 < len(body["text"].strip()) <= 12000:
+            elif flow.prompt and isinstance(body.get("text"), str):
+                state = await flow.context.get_state()
+                limit = 500499 if state == bot.DeliveryRuleState.products.state else 12000
+                if not 0 < len(body["text"].strip()) <= limit:
+                    raise ControlError("Проверьте длину введённого текста.")
                 text = body["text"].strip()
             else:
                 raise ControlError("Выберите действие из меню или заполните поле.")
@@ -232,6 +245,33 @@ class Controls:
             raise ControlError("Нет права на это действие.")
         self.flows.pop(uid, None)
         flow.buttons.clear()
+        state = await flow.context.get_state()
+        delivery_input = state in (bot.DeliveryRuleState.products.state, bot.DeliveryRuleState.response.state)
+        delivery_callback = key == "delivery" or bool(key and key.startswith("delivery_"))
+        if not delegation and (delivery_callback or (text is not None and delivery_input)):
+            try:
+                flow.delivery_lots = await asyncio.to_thread(self.delivery_lots, runtime)
+            except Exception:
+                raise ControlError("FunPay не отдал список ваших обычных лотов. Попробуйте ещё раз.") from None
+            lot_ids = {int(lot.id) for lot in flow.delivery_lots}
+            if text is not None:
+                saved = await flow.context.get_data()
+                rule_id, lot_id = saved.get("delivery_rule_id"), saved.get("delivery_lot_id")
+            elif key.startswith("delivery_pick:"):
+                rule_id, lot_id = None, int(key.rsplit(":", 1)[1])
+            elif re.match(r"^delivery_(?:rule|stock|edit|toggle|rule_restore|rule_disable|clear_ask|clear|delete_ask|delete):", key):
+                rule_id, lot_id = int(key.rsplit(":", 1)[1]), None
+            else:
+                rule_id, lot_id = None, None
+            if rule_id:
+                rule = await self.manager.db.get_delivery_rule(uid, rule_id)
+                if not rule:
+                    raise ControlError("Правило автовыдачи больше не существует.")
+                lot_id = int(rule["lot_id"])
+            if lot_id is not None and lot_id not in lot_ids:
+                raise ControlError("Лот больше не доступен в выбранном аккаунте.")
+            if self.manager.get(uid) is not runtime:
+                raise ControlError("Аккаунт изменился. Откройте настройки заново.")
         panel = PanelBot(uid, flow)
         try:
             event = panel.message(text) if text is not None else panel.callback(key)
@@ -257,7 +297,26 @@ class Controls:
             self.flows.pop(next(iter(self.flows)))
         self.flows[uid] = flow
         input_kind = prompt_kind(flow, panel.blocks)
-        if flow.prompt and await flow.context.get_state() == bot.FunPayLotCreateState.game_search.state:
+        state = await flow.context.get_state()
+        input_value = None
+        if flow.prompt and state == bot.FunPayLotCreateState.game_search.state:
             input_kind = "lot_search"
-        return {"blocks": panel.blocks, "alerts": panel.alerts,
-                "step": flow.token, "prompt": flow.prompt, "input_kind": input_kind}
+        elif not delegation and state == bot.DeliveryRuleState.products.state:
+            input_kind = "private-multiline"
+        elif not delegation and state == bot.DeliveryRuleState.response.state:
+            input_kind = "delivery_template"
+            draft = await flow.context.get_data()
+            if draft.get("delivery_rule_id"):
+                rule = await self.manager.db.get_delivery_rule(uid, draft["delivery_rule_id"])
+                if rule and any(int(lot.id) == int(rule["lot_id"]) for lot in flow.delivery_lots or []):
+                    input_value = rule["response"]
+        elif not delegation and state == bot.AutoReplyState.review_text.state:
+            input_kind = "review_template"
+            draft = await flow.context.get_data()
+            row = await self.manager.db.get_user(uid)
+            input_value = row[f"review_reply_{draft['stars']}"] if row else None
+        result = {"blocks": panel.blocks, "alerts": panel.alerts,
+                  "step": flow.token, "prompt": flow.prompt, "input_kind": input_kind}
+        if input_value is not None:
+            result["input_value"] = input_value
+        return result

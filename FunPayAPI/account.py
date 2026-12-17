@@ -358,8 +358,7 @@ class Account:
 
             for chat_id in chats_data:
                 literal_chat_id = None
-                if chat_id in users_ids:
-                    user_id = users_ids[chat_id]
+                if type(user_id := users_ids.get(chat_id)) is int and user_id > 0:
                     id1, id2 = sorted([self.id, user_id])
                     literal_chat_id = f"users-{id1}-{id2}"
                 objects.append({"type": "chat_node", "id": literal_chat_id or chat_id, "tag": tags.get(chat_id) or "00000000",
@@ -757,8 +756,10 @@ class Account:
 
                 name = i["data"]["node"]["name"]
                 id_ = i["data"]["node"]["id"]
+                if isinstance(id_, str) and id_.isascii() and id_.isdigit():
+                    id_ = int(id_)
                 tag = i["tag"]
-                result_ids = {name, str(id_), id_} & set(chats_data.keys() if isinstance(chats_data, dict) else chats_data)
+                result_ids = {name, str(id_), id_} & set(chats_data)
                 for result_id in result_ids:
                     if i["data"]["node"]["silent"]:
                         interlocutor_id = None
@@ -2181,10 +2182,14 @@ class Account:
             ids[interlocutor_id] = interlocutor_username
 
         for i in json_messages:
-            if i["id"] < from_id:
+            try:
+                message_id = int(i["id"])
+                author_id = int(i["author"])
+            except (KeyError, TypeError, ValueError):
                 continue
-            author_id = i["author"]
-            parser = BeautifulSoup(i["html"].replace("<br>", "\n"), "lxml")
+            if message_id < from_id:
+                continue
+            parser = BeautifulSoup((i.get("html") or "").replace("<br>", "\n"), "lxml")
 
             # Если ник или бейдж написавшего неизвестен, но есть блок с данными об авторе сообщения
             if None in [ids.get(author_id), badges.get(author_id)] and (
@@ -2193,7 +2198,7 @@ class Account:
                     badge = author_div.find("span", {"class": "chat-msg-author-label label label-success"})
                     badges[author_id] = badge.text if badge else 0
                 if ids.get(author_id) is None:
-                    author = author_div.find("a").text.strip()
+                    author = (author_div.find("a") or author_div).get_text(strip=True)
                     ids[author_id] = author
                     if mb_chat_is_private:
                         if author_id == interlocutor_id and not interlocutor_username:
@@ -2217,8 +2222,8 @@ class Account:
             if has_image and not message_text:
                 message_text = None
 
-            message_obj = types.Message(i["id"], message_text, chat_id, interlocutor_username, interlocutor_id,
-                                        None, author_id, i["html"], image_link, image_name,
+            message_obj = types.Message(message_id, message_text, chat_id, interlocutor_username, interlocutor_id,
+                                        None, author_id, i.get("html") or "", image_link, image_name,
                                         determine_msg_type=False,
                                         tag=tag)
             message_obj.sent_at = _message_time(i, parser)

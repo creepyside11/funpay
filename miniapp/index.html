@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="/miniapp/brand.svg">
   <title>FunPay · Кабинет продавца</title>
-  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=3">
+  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=4">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script defer src="/miniapp/app.js?v=dashboard-4"></script>
+  <script defer src="/miniapp/app.js?v=dashboard-5"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -29,6 +29,11 @@
     <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13.5 2.8 5 13h6l-.5 8.2L19 11h-6z"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 6-2 6-2 8h16c0-2-2-2-2-8m-8 11a2 2 0 0 0 4 0"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.8 20 6v5.5c0 4.7-3.1 7.7-8 9.7-4.9-2-8-5-8-9.7V6z M8.7 11.7l2.2 2.2 4.5-4.5"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.3"/><path d="M5 20v-1.6c0-2.6 2.2-4.4 4.8-4.4h4.4c2.6 0 4.8 1.8 4.8 4.4V20"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6m-7.5 9.5-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5-.1m6 3.1a3.5 3.5 0 0 0 1.8-1l4-4a3.5 3.5 0 0 0-5-5l-1 1"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-5 5 5"/></symbol>
   </svg>
 
@@ -167,15 +172,15 @@
             <h2 id="profile-name">FunPay</h2><p id="profile-status">Загрузка подключения</p>
             <select id="accounts" aria-label="Выбрать аккаунт" hidden></select>
             <a id="profile-link" class="button button-secondary" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Профиль FunPay <svg class="icon"><use href="#i-up"/></svg></a>
-            <button type="button" id="access-control" class="button button-secondary" hidden>Доступ к аккаунту</button>
+            <a href="#access" id="access-control" class="button button-secondary" hidden><svg class="icon"><use href="#i-shield"/></svg> Доступ к аккаунту</a>
             <button type="button" id="return-to-bot" class="button button-secondary" hidden>Вернуться в бот <svg class="icon"><use href="#i-arrow"/></svg></button>
           </article>
           <article class="panel"><div class="panel-head"><h2>Инструменты</h2></div>
             <div class="tools">
               <button data-tool="autoreply">Текст и расписание автоответов</button>
               <button data-tool="command_replies">Команды покупателей</button>
-              <button data-tool="review_replies">Шаблоны ответов на отзывы</button>
-              <button data-tool="delivery">Правила выдачи и склад</button>
+              <button data-tool="delivery">Автовыдача · правила и склад</button>
+              <button data-tool="review_replies">Автоответы на отзывы · 1–5★</button>
               <button data-tool="auto_raise">Поднятие лотов</button>
               <button data-tool="notification_targets">Чаты для уведомлений</button>
               <button data-tool="balance">Подробный баланс</button>
@@ -184,6 +189,34 @@
           </article>
           <article class="panel settings"><div class="panel-head"><div><h2>Автоматизация</h2><p>Изменения сохраняются сразу</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-zap"/></svg></span></div><div class="list" id="settings-list"></div></article>
           <article class="panel settings"><div class="panel-head"><div><h2>Уведомления</h2><p>События в Telegram</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bell"/></svg></span></div><div class="list" id="notifications-list"></div></article>
+        </div>
+      </section>
+      <section id="access" class="screen" aria-labelledby="access-title" hidden>
+        <a href="#bot" class="access-back"><svg class="icon"><use href="#i-arrow"/></svg> Настройки бота</a>
+        <header class="access-hero">
+          <div class="access-hero-art" aria-hidden="true"><div class="access-orbit"></div><svg class="icon"><use href="#i-shield"/></svg></div>
+          <div class="access-eyebrow"><span class="dot"></span> КОМАНДА · FUNPAY</div>
+          <h1 id="access-title">Доступ к аккаунту</h1>
+          <p>Приглашай помощников и выбирай, что им можно делать.</p>
+          <span class="access-account"><svg class="icon"><use href="#i-user"/></svg><strong id="access-account-name">FunPay</strong></span>
+        </header>
+        <div class="access-layout">
+          <article class="access-roster">
+            <div class="access-roster-head">
+              <div><h2>Команда</h2><p>Доступы только к выбранному аккаунту</p></div>
+              <button type="button" class="button button-primary access-primary" id="access-invite" disabled><svg class="icon"><use href="#i-plus"/></svg> Пригласить</button>
+            </div>
+            <div class="access-tabs" aria-label="Список доступов">
+              <button type="button" id="access-active-tab" aria-pressed="true">Участники <b>0</b></button>
+              <button type="button" id="access-invited-tab" aria-pressed="false">Приглашения <b>0</b></button>
+            </div>
+            <p class="access-error" id="access-error" role="alert" hidden></p>
+            <div class="access-entries" id="access-entries" aria-live="polite"></div>
+          </article>
+          <aside class="access-info">
+            <span class="access-icon"><svg class="icon"><use href="#i-shield"/></svg></span>
+            <div><h2>Аккаунт под твоим контролем</h2><p>Ссылка одноразовая, срок действия — 24 часа. Ключи, плагины и выдача доступов остаются у владельца.</p></div>
+          </aside>
         </div>
       </section>
       <p class="sr-only" id="feedback" aria-live="polite"></p>
@@ -198,6 +231,14 @@
     <div class="panel-head"><h2 id="panel-title"></h2><button class="icon-button" id="panel-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>
     <div id="panel-content"></div>
     <p id="panel-error" role="alert" hidden></p>
+  </dialog>
+  <dialog id="invite-sheet" class="detail invite-sheet" aria-labelledby="invite-sheet-title">
+    <div class="invite-sheet-head">
+      <span class="access-icon"><svg class="icon"><use href="#i-link"/></svg></span>
+      <div><p class="access-eyebrow" id="invite-sheet-account">FUNPAY</p><h2 id="invite-sheet-title">Новое приглашение</h2></div>
+      <button class="icon-button" id="invite-sheet-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="invite-sheet-body"></div>
   </dialog>
   <dialog id="thread" class="detail" aria-labelledby="thread-name">
     <div class="panel-head"><h2 id="thread-name"></h2><button class="icon-button" id="thread-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>

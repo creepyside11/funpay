@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Generator, Callable
 
 import requests
@@ -103,6 +104,12 @@ class Runner:
         self.__orders_counters: dict | None = None
         self.__chat_bookmarks: list[dict] = []
         self.__chat_nodes: dict[int, tuple[dict, int]] = {}
+        self.__pending_history = OrderedDict()
+        self.__last_active_scan = 0.0
+        self.__last_bookmark_refresh = 0.0
+        self.__initial_bookmark_floor = 0
+        self.__has_bookmark_snapshot = False
+        self.__active_scan_offset = 0
         self.__chat_bookmarks_time = 0
         self.account.runner = self
 
@@ -276,7 +283,11 @@ class Runner:
                               (obj["type"] == "chat_node" and (data := obj.get("data")) and
                                (node := data.get("node")) and
                               (node_id:=node.get("id")) and (messages := data.get("messages")))):
-                            last_msg_id = messages[-1]["id"]
+                            try:
+                                node_id = int(node_id)
+                                last_msg_id = max(int(message["id"]) for message in messages)
+                            except (KeyError, TypeError, ValueError):
+                                continue
                             if (last_msg_id > self.last_messages_ids.get(node_id, 0) and
                                     (node_id not in self.__chat_nodes or last_msg_id > self.__chat_nodes[node_id][-1])):
                                 self.__chat_nodes[node_id] = (obj, last_msg_id)
@@ -289,15 +300,16 @@ class Runner:
 
 
 
-    def get_updates(self) -> dict:
+    def get_updates(self, *, force_bookmarks: bool = False) -> dict:
         """
         Запрашивает список событий FunPay.
 
         :return: ответ FunPay.
         :rtype: :obj:`dict`
         """
-        response = self.account.abuse_runner(last_msg_event_tag=self.__last_msg_event_tag,
-                                               last_order_event_tag=self.__last_order_event_tag)
+        tag = utils.random_tag() if force_bookmarks else self.__last_msg_event_tag
+        response = self.account.abuse_runner(last_msg_event_tag=tag,
+                                            last_order_event_tag=self.__last_order_event_tag)
         json_response = response.json()
         return json_response
 
@@ -323,7 +335,8 @@ class Runner:
         # сортируем в т.ч. для того, корректно реагировало на сообщения покупателей сразу после оплаты (плагины автовыдачи)
         for obj in sorted(updates_objects, key=lambda x: x.get("type") == "orders_counters", reverse=True):
             if obj.get("type") == "chat_bookmarks":
-                events.extend(self.parse_chat_updates(obj))
+                if isinstance(obj.get("data"), dict) and "html" in obj["data"]:
+                    events.extend(self.parse_chat_updates(obj))
             elif obj.get("type") == "orders_counters":
                 events.extend(self.parse_order_updates(obj))
         if self.__first_request:
@@ -349,6 +362,7 @@ class Runner:
         self.__last_msg_event_tag = obj.get("tag")
         parser = BeautifulSoup(obj["data"]["html"], "lxml")
         chats = parser.find_all("a", {"class": "contact-item"})
+        is_initial_snapshot = not self.__has_bookmark_snapshot
 
         # Получаем все изменившиеся чаты
         for chat in chats:
@@ -392,13 +406,22 @@ class Runner:
 
             self.account.add_chats([chat_obj])
             self.runner_last_messages[chat_id] = [node_msg_id, user_msg_id, last_msg_text_or_none]
-            if self.__first_request:
+            if is_initial_snapshot:
                 events.append(InitialChatEvent(self.__last_msg_event_tag, chat_obj))
                 if self.make_msg_requests:
                     self.last_messages_ids[chat_id] = node_msg_id
                 continue
+            elif (prev_node_msg_id == -1 and node_msg_id <= self.__initial_bookmark_floor
+                  and self.make_msg_requests):
+                # A cold refresh may reveal a previously unseen old chat. Establish
+                # its baseline without notifying on history predating startup.
+                self.last_messages_ids[chat_id] = node_msg_id
             else:
                 lcmc_events.append(LastChatMessageChangedEvent(self.__last_msg_event_tag, chat_obj))
+
+        if is_initial_snapshot:
+            self.__initial_bookmark_floor = max(self.last_messages_ids.values(), default=0)
+            self.__has_bookmark_snapshot = True
 
         # Если есть события изменения чатов, значит это не первый запрос и ChatsListChangedEvent будет первым событием
         if lcmc_events:
@@ -415,6 +438,13 @@ class Runner:
 
 
         for lcmc_event in lcmc_events:
+            chat = lcmc_event.chat
+            if chat.node_msg_id > self.last_messages_ids.get(chat.id, -1):
+                self.__pending_history[chat.id] = chat
+                self.__pending_history.move_to_end(chat.id)
+                # The upstream bookmark list holds at most 50 chats.
+                if len(self.__pending_history) > 200:
+                    self.__pending_history.popitem(last=False)
             if lcmc_event.chat.node_msg_id <= self.last_messages_ids.get(lcmc_event.chat.id, -1):
                 lcmc_events_without_new_mess.append(lcmc_event)
             elif lcmc_event.chat.node_msg_id <= self.__chat_nodes.get(lcmc_event.chat.id, ({}, -1))[-1]:
@@ -448,8 +478,50 @@ class Runner:
                     events.extend(new_msg_events[i.chat.id])
         return events
 
+    def retry_pending_history(self) -> list[NewMessageEvent]:
+        """Retry one rotating batch even if the bookmark tag hasn't changed."""
+        for cid, chat in tuple(self.__pending_history.items()):
+            if self.last_messages_ids.get(cid, -1) >= chat.node_msg_id:
+                self.__pending_history.pop(cid, None)
+        chats = list(self.__pending_history.values())[:self.runner_len]
+        if not chats or not self.make_msg_requests:
+            return []
+        for chat in chats:
+            self.__pending_history.move_to_end(chat.id)
+        # A stale tag or a read by another client must not suppress the fresh history.
+        events = self.generate_new_message_events(
+            {chat.id: chat.name for chat in chats}, use_runner_context=False, attempts=1
+        )
+        return [event for chat_events in events.values() for event in chat_events]
+
+    def scan_recent_history(self) -> list[NewMessageEvent]:
+        """Check already-known conversations even when read activity hides a bookmark event."""
+        now = time.monotonic()
+        if not self.make_msg_requests or now - self.__last_active_scan < 15:
+            return []
+        # Poll the two newest chats first and rotate four other known chats through
+        # the same upstream request. Never replay a chat without a baseline.
+        chats = sorted(
+            (cid for cid, last_id in self.last_messages_ids.items()
+             if last_id > 0 and cid in self.runner_last_messages and cid not in self.__pending_history),
+            key=lambda cid: max(self.runner_last_messages[cid][0], self.last_messages_ids[cid]),
+            reverse=True,
+        )
+        if not chats:
+            return []
+        self.__last_active_scan = now
+        recent, tail = chats[:2], chats[2:50]
+        if tail:
+            start = self.__active_scan_offset % len(tail)
+            recent += (tail[start:] + tail[:start])[:4]
+            self.__active_scan_offset = (start + 4) % len(tail)
+        data = {cid: chat.name if (chat := self.account.get_chat_by_id(cid)) else None for cid in recent}
+        events = self.generate_new_message_events(data, use_runner_context=False, attempts=1)
+        return [event for chat_events in events.values() for event in chat_events]
+
     def generate_new_message_events(self, chats_data: dict[int, str],
-                                    chats: dict[int | str, list[types.Message]] | None = None) -> dict[int, list[NewMessageEvent]]:
+                                    chats: dict[int | str, list[types.Message]] | None = None,
+                                    *, use_runner_context: bool = True, attempts: int = 3) -> dict[int, list[NewMessageEvent]]:
         """
         Получает историю переданных чатов и генерирует события новых сообщений.
 
@@ -466,26 +538,25 @@ class Runner:
         """
 
         if chats is None:
-            attempts = 3
+            max_attempts = attempts
             while attempts:
                 attempts -= 1
                 try:
-                    chats = self.account.get_chats_histories(chats_data, include_runner_context=True)
+                    chats = self.account.get_chats_histories(chats_data, include_runner_context=use_runner_context)
                     break
-                except exceptions.RequestFailedError as e:
-                    logger.error(e)
-                except:
-                    logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}.")
-                    logger.debug("TRACEBACK", exc_info=True)
-                time.sleep(1)
+                except Exception:
+                    logger.debug("Не удалось получить истории чатов", exc_info=True)
+                if attempts:
+                    time.sleep(1)
             else:
-                logger.error(f"Не удалось получить истории чатов {list(chats_data.keys())}: превышено кол-во попыток.")
+                if max_attempts > 1:
+                    logger.warning("Не удалось получить истории чатов: превышено кол-во попыток")
                 return {}
 
         result = {}
 
         for cid in chats:
-            messages = chats[cid]
+            messages = sorted({message.id: message for message in chats[cid]}.values(), key=lambda message: message.id)
             result[cid] = []
             self.by_bot_ids[cid] = self.by_bot_ids.get(cid) or []
 
@@ -505,12 +576,14 @@ class Runner:
 
             # Если нет сохраненного ID последнего сообщения
             if not self.last_messages_ids.get(cid):
-                messages = [m for m in messages if
-                            m.id > min(self.last_messages_ids.values(), default=10 ** 20)] or messages[-1:]
+                messages = [m for m in messages if m.id > self.__initial_bookmark_floor]
+                if not messages:
+                    continue
 
             self.last_messages_ids[cid] = messages[-1].id  # Перезаписываем ID последнего сообщение
             self.chat_node_tags[cid] = messages[-1].tag # Перезаписываем тег чата
-            self.users_ids[cid] = messages[-1].interlocutor_id
+            if type(peer := messages[-1].interlocutor_id) is int and peer > 0 and peer != self.account.id:
+                self.users_ids[cid] = peer
             self.by_bot_ids[cid] = [i for i in self.by_bot_ids[cid] if i > self.last_messages_ids[cid]]  # чистим память
 
             for msg in messages:
@@ -642,8 +715,16 @@ class Runner:
                 if time.time() - last_refresh >= interval:
                     self.account.get(update_phpsessid=True)
                     last_refresh = time.time()
-                if not (self.__orders_counters and self.__chat_bookmarks):
-                    updates_objects = self.get_updates()["objects"]
+                # Even if the website reads a brand-new chat immediately and
+                # the regular incremental tag does not surface it, obtain a
+                # full current bookmark snapshot periodically.
+                now = time.monotonic()
+                force_bookmarks = self.make_msg_requests and now - self.__last_bookmark_refresh >= 30
+                if force_bookmarks or not (self.__orders_counters and self.__chat_bookmarks):
+                    result = self.get_updates(force_bookmarks=True) if force_bookmarks else self.get_updates()
+                    updates_objects = result["objects"]
+                    if force_bookmarks:
+                        self.__last_bookmark_refresh = now
                     is_request_made = True
                 else:
                     updates_objects = [self.__orders_counters,]
@@ -663,6 +744,10 @@ class Runner:
                     # если сделали запрос и не получили эвентов, то сохраненные чаты нам больше не понадобятся
                     self.__chat_nodes = {}
                 for event in events:
+                    yield event
+                for event in self.retry_pending_history():
+                    yield event
+                for event in self.scan_recent_history():
                     yield event
             except Exception as e:
                 if not ignore_exceptions:
