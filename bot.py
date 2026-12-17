@@ -108,6 +108,7 @@ AUTO_LOTS_PLUGIN_UUID = "77b095e0-13a1-4e12-9c52-3a7b83a89b11"
 ADVANCED_STATS_PLUGIN_UUID = "c55a4072-eab8-4d87-8f17-b111e4b8bb22"
 STATUS_PLUGIN_UUID = "b19339bb-8f13-49cb-a4c1-0d3a55e1cc33"
 TELEGRAM_CHANNEL_BOOST_PLUGIN_UUID = "3f4874b9-0797-4d4a-aba6-c69aa63b2e08"
+LIS_SKINS_PLUGIN_UUID = "afc83ac9-668d-43e3-88ca-6c375864fcc6"
 AUTO_SMM_PLUGIN_UUID = "6a76248a-f44d-4fc3-98d5-d40c0a2663b7"
 AI_ASSISTANT_PLUGIN_UUID = "1d8870db-4d2c-4e8a-9d5f-884cbfa13fe1"
 EMERALD_PROMO_PLUGIN_UUID = "9ee0d7d1-2cef-45c5-b1ac-67c4c1f3ef8a"
@@ -181,6 +182,14 @@ READY_PLUGINS = (
         "и безопасно передаёт ему владельца.",
         source_file="TelegramChannelBoost.py",
         builtin_settings=False,
+    ),
+    ReadyPluginSpec(
+        LIS_SKINS_PLUGIN_UUID, "LisSkins.py", "CS2 · LIS-SKINS", "1.0.0",
+        "Витрина CS2, персональные лоты и обмен Steam",
+        "Подключите API LIS-SKINS, укажите курс, наценку и лоты CS2. "
+        "Покупатель выбирает номер скина, получает цену с комиссией и оплачивает на FunPay. "
+        "Плагин отправляет скин по ссылке обмена Steam и удаляет неоплаченные лоты по таймеру.",
+        source_file="LisSkins.py", builtin_settings=False,
     ),
     ReadyPluginSpec(
         AUTO_SMM_PLUGIN_UUID,

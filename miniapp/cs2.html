@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CS2 • Каталог скинов</title>
+<link rel="stylesheet" href="/cs2/cs2.css">
+<script defer src="/cs2/cs2.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg width="29" height="26" viewBox="0 0 29 26" aria-hidden="true"><path fill="currentColor" d="M0 25 10 1h7L7 25zm12 0L22 1h7L19 25z"/></svg>CS2 <span>/</span> SKINS</div>
+<a id="shop" hidden>Чат FunPay ↗</a><span id="state">Загрузка…</span>
+</div></header>
+<main class="wrap">
+<section class="intro">
+<div><small>COUNTER-STRIKE 2</small><h1>Каталог скинов</h1></div>
+<p id="guide">Скопируйте номер скина и отправьте в чат продавца на FunPay. Бот сообщит цену с комиссией и предложит создать лот.</p>
+</section>
+<div class="filters">
+<label>Поиск<input id="search" type="search" placeholder="Название или #6" autocomplete="off"></label>
+<label>Оружие<select id="weapon"><option value="">Все модели</option></select></label>
+<label>Износ<select id="wear"><option value="">Любой износ</option></select></label>
+<label>Серия<select id="series"><option value="">Все серии</option><option>StatTrak™</option><option>Souvenir</option><option>Обычная</option></select></label>
+<button id="reset">Сбросить</button>
+</div>
+<div class="toolbar"><strong id="count" aria-live="polite"></strong><button id="sort">По номеру ↓</button></div>
+<section id="cards" aria-label="Скины"></section>
+<p id="empty" role="status"></p>
+<button hidden id="more">Показать ещё</button>
+<footer>Изображения Steam · CSGO-API by ByMykel &nbsp; / &nbsp; Внешний вид и наклейки конкретного экземпляра могут отличаться.</footer>
+</main>
+<template id="card">
+<article>
+<div class="top"><b></b><small></small></div>
+<img loading="lazy" decoding="async" alt="">
+<div class="info"><span></span><h2></h2><button><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V4Q13 2 11 2H4Q2 2 2 4V11Q2 13 4 13H5"/></svg><em></em></button></div>
+</article>
+</template>
+</body></html>

@@ -428,6 +428,12 @@ async def start_dashboard(
                 "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
             ),
         })
+        if request.path.startswith("/cs2"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; img-src 'self' https://*.steamstatic.com "
+                "https://*.steamcontent.com https://*.lis-skins.com https://lis-skins.com; "
+                "object-src 'none'; base-uri 'none'; form-action 'none'"
+            )
         return response
 
     async def index(request: web.Request) -> web.FileResponse:
@@ -443,6 +449,33 @@ async def start_dashboard(
         return web.Response(text="ok")
 
     app = web.Application(middlewares=[security_headers], client_max_size=6 * 1024**2)
+    async def skins(request):
+        from bot import LIS_SKINS_PLUGIN_UUID
+        slug = request.match_info.get("slug")
+        if not slug:
+            demo = json.loads((ASSETS / "cs2-demo.json").read_text(encoding="utf-8"))
+            return dashboard.response({"demo": True, "items": demo})
+        for runtime in manager.plugins.runtimes.values():
+            plugin = runtime.plugins.get(LIS_SKINS_PLUGIN_UUID)
+            if plugin and plugin.enabled:
+                shop = getattr(plugin.module, "_shop", None)
+                if shop and shop.slug == slug:
+                    return dashboard.response(shop.public())
+        return dashboard.response({"items": [], "offline": True}, 404)
+
+    async def storefront(request):
+        name = request.match_info.get("file", "cs2.html")
+        return web.FileResponse(ASSETS / name, headers={
+            "Cache-Control": "no-cache", "X-Robots-Tag": "noindex",
+        })
+
+    app.router.add_get("/cs2", storefront)
+    app.router.add_get("/cs2/", storefront)
+    app.router.add_get(r"/cs2/{file:cs2[.](css|js)}", storefront)
+    app.router.add_get("/cs2/data", skins)
+    app.router.add_get("/cs2/{slug}/data", skins)
+    app.router.add_get("/cs2/{slug}", storefront)
+    app.router.add_get("/cs2/{slug}/", storefront)
     app.router.add_get("/", index)
     app.router.add_get("/miniapp", index)
     app.router.add_get("/miniapp/", index)
