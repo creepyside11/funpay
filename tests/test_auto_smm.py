@@ -332,3 +332,69 @@ def test_stock_rejection_respects_form_and_minimum():
     assert plugin._stock(item, form, 9990) == 990
     with pytest.raises(ValueError):
         plugin._stock(item, form, 50)
+
+
+@pytest.mark.parametrize("content", [
+    '\ufeffВот результат: ```JSON\n{"params":{"p1":"рефералы"}}\n```',
+    '<think>{"skip":true}</think>{"params":{"p1":"рефералы",},}',
+    [{"type": "text", "text": '{"params":'}, {"type": "text", "text": '{"p1":"рефералы"}}'}],
+    {"params": {"p1": "рефералы"}},
+    r'"{\"params\":{\"p1\":\"рефералы\"}}"',
+])
+def test_ai_content_variations(content):
+    assert plugin._ai_object(content) == {"params": {"p1": "рефералы"}}
+
+
+def test_ai_preserves_punctuation_inside_description():
+    assert plugin._ai_object('{"desc":"a,}b,]c",}') == {"desc": "a,}b,]c"}
+
+
+@pytest.mark.parametrize("content", ["", None, "thinking", '{"ru":{"desc":{}}', '{"a":1} {"b":2}'])
+def test_ai_rejects_incomplete_or_ambiguous(content):
+    with pytest.raises(plugin._AIResponseError):
+        plugin._ai_object(content)
+
+
+def _response(body, code=200):
+    response = plugin.requests.Response()
+    response.status_code = code
+    response._content = body.encode()
+    return response
+
+
+def test_ai_stream():
+    chunks = ['{"params":', '{"p1":"рефералы"}}']
+    body = "".join("data: " + plugin.json.dumps({"choices": [{"delta": {"content": c}}]})
+                   + "\n\n" for c in chunks) + "data: [DONE]\n"
+    assert plugin._ai_response(_response(body)) == {"params": {"p1": "рефералы"}}
+
+
+def test_ai_fallback_and_retry(monkeypatch):
+    cfg = dict(ai_model="test", ai_url="https://example.test", ai_token_enc="test")
+    monkeypatch.setattr(plugin, "_secret_box", lambda: type("Box", (), {"decrypt": str}))
+    calls = []
+    replies = iter([_response("unsupported", 400), _response('{"choices":[{"finish_reason":"length"}]}'),
+                    _response(r'{"choices":[{"message":{"content":"{\"params\":{\"p1\":\"2\"}}"}}]}')])
+
+    def post(url, json, **kwargs):
+        calls.append(json.copy())
+        return next(replies)
+
+    monkeypatch.setattr(plugin.requests, "post", post)
+    result = asyncio.run(plugin._prepare_request("ИИ, тип услуги", plugin._ask, cfg, "test", {}))
+    assert result == {"params": {"p1": "2"}}
+    assert ["response_format" in call for call in calls] == [True, False, False]
+    assert "Предыдущий ответ" in calls[-1]["messages"][0]["content"]
+
+
+def test_ai_persistent_invalid_response(monkeypatch):
+    calls = []
+
+    def invalid(**kwargs):
+        calls.append(kwargs)
+        return plugin._ai_response(_response("<html>private data</html>"))
+
+    with pytest.raises(plugin._AIResponseError, match="ИИ, текст лота: API вернул HTML") as err:
+        asyncio.run(plugin._prepare_request("ИИ, текст лота", invalid))
+    assert "private data" not in str(err.value)
+    assert len(calls) == 2
