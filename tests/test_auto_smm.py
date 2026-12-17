@@ -581,3 +581,56 @@ def test_no_binding_by_id_or_prefix_alone(monkeypatch):
     account = SimpleNamespace(get_lot_fields=lambda _: SimpleNamespace(title_ru="Telegram Рефералы 2", title_en=""))
     monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=account))
     assert not asyncio.run(plugin._bind_publication(record, [lot], check_details=True, new_ids={"55"}))
+
+
+@pytest.mark.parametrize("name", ["Рефералы @pawsog_bot (PAWS)", "Рефералы для ботов указанных в описании S1"])
+@pytest.mark.parametrize("more, expected", [
+    ([], "Реклама"),
+    (["Другое"], "Другое"),
+    (["Запуски ботов", "Другое"], "Запуски ботов"),
+    (["Рефералы", "Запуски ботов", "Другое"], "Рефералы"),
+])
+@pytest.mark.parametrize("reply", [{"skip": True}, {"params": {"p1": "Подписчики"}},
+                                    {"params": {"p1": "Реклама"}}])
+def test_bot_referral_priority(monkeypatch, name, more, expected, reply):
+    labels = ["Реакции", "Просмотры", "Подписчики", "Репосты", "Комментарии",
+              "Голоса", "Реклама", "Дизайн", "Буст"] + more
+    field = dict(name="fields[type]", label="Тип услуги",
+                 options=[dict(label=k, value=str(i)) for i, k in enumerate(labels)])
+    lot = {"fields[summary][ru]": name, "fields[desc][ru]": "Рефералы"}
+    monkeypatch.setattr(plugin, "_ask", lambda *args: reply)
+    result = asyncio.run(plugin._classify({}, {"name": name}, "Telegram", {"p1": field}, lot))
+    assert result["fields[type]"] == str(labels.index(expected))
+
+
+def test_ads_are_not_default_for_unrelated_referrals():
+    field = {"options": [{"label": "Реклама", "value": "ads"}]}
+    with pytest.raises(plugin._NoServiceType):
+        plugin._fallback_type(field, {"name": "Рефералы сайта"}, True)
+
+
+@pytest.mark.parametrize("service, warranty, slogan", [
+    ("Рефералы @pawsog_bot (PAWS)", "Без гарантии", "Автонакрутка 24/7"),
+    ("Рефералы для ботов указанных в описании S1", "Без гарантии", "Автонакрутка 24/7"),
+    ("Referrals for bots listed in the description S1", "No guarantee", "Automatic delivery 24/7"),
+    ("Рефералы @pawsog_bot " + "дополнительные условия " * 7, "Без гарантии", "24/7"),
+])
+def test_fit_real_titles(service, warranty, slogan):
+    layout = plugin._template("█▆▄▂▁ ◆ TELEGRAM 🟦 | ПОДПИСЧИКИ 🔵 | [ БЕЗ ГАРАНТИИ ] 🟦 | АВТОНАКРУТКА 24/7 ◆ ▁▂▄▆█")
+    values = dict(zip(layout[1], ["Telegram", service, warranty, slogan], strict=True))
+    original = plugin._render(layout, values)
+    assert plugin._title_length(original) > 100
+    result = plugin._fit_title(original, layout, values, 100, "Telegram")
+    assert plugin._title_length(result) <= 100
+    assert service.split()[0].upper() in result
+    if "@" in service:
+        assert "@PAWSOG_BOT" in result
+    if "S1" in service:
+        assert "S1" in result
+    assert result.count("[") == result.count("]")
+
+
+def test_short_title_stays_exactly_as_rendered():
+    layout = plugin._template("◆ TELEGRAM 🟦 | ПОДПИСЧИКИ ◆")
+    rendered = plugin._render(layout, layout[1])
+    assert plugin._fit_title(rendered, layout, layout[1], 100, "Telegram") == rendered

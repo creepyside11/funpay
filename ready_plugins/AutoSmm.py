@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.9"
+VERSION = "1.3.0"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -1746,6 +1746,64 @@ def _render(layout, values):
     return "".join(output).strip()
 
 
+def _title_length(text):
+    # Browser maxlength counts UTF-16 code units, including both halves of an emoji.
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit_title(title, layout, values, limit, network):
+    if _title_length(title) <= limit:
+        return title
+    # Keep the original frame as long as possible. Never slice rendered markup.
+    compact = re.sub(r"\s+", " ", title).strip()
+    for change in (
+        lambda t: re.sub(r"\s*([|┃│])\s*", r"\1", t),
+        lambda t: re.sub(r"\[\s+|\s+\]", lambda m: m[0].strip(), t),
+        lambda t: re.sub(r"[\u2580-\u259f]{2,}", lambda m: m[0][:1], t),
+        lambda t: re.sub(r"\s*([◆◇])\s*", r"\1", t),
+    ):
+        compact = change(compact)
+        if _title_length(compact) <= limit:
+            return compact
+
+    # For the four-block sample, shorten only its optional 24/7 slogan first.
+    keys = list(layout[1])
+    if len(keys) >= 4 and re.fullmatch(r"[^0-9@]+24/7", values[keys[-1]].strip()):
+        reduced = dict(values)
+        reduced[keys[-1]] = "24/7"
+        return _fit_title(_render(layout, reduced), layout, reduced, limit, network)
+    segments = [values[k].strip().upper() if layout[1][k].isupper() else values[k].strip() for k in keys]
+    platform = network.upper()
+    if len(segments) > 1 and _normalize(segments[0]) in {_normalize(network), "tg", "тг"}:
+        segments.pop(0)
+    # The sample starts with the service and then optional warranty and promotion.
+    # Remove whole trailing blocks so a negation or a duration is never cut in half.
+    service = segments[0]
+    for count in range(len(segments), 0, -1):
+        body = " | ".join(segments[:count])
+        variants = [f"◆ {platform} | {body} ◆", f"{platform} | {body}"]
+        if count == 1:
+            variants.append(body)
+        for variant in variants:
+            if _title_length(variant) <= limit:
+                return variant
+
+    # Last resort for an overlong service itself. Preserve its identifying handle.
+    handle = re.search(r"(?<!\w)@[a-zA-Z0-9_]+", service)
+    suffix = "… " + handle[0] if handle else "…"
+    words = (service[:handle.start()] + service[handle.end():] if handle else service).split()
+    prefix = []
+    for word in words:
+        if _title_length(" ".join([*prefix, word]) + suffix) > limit:
+            break
+        prefix.append(word)
+    while prefix and prefix[-1].casefold() in {"без", "с", "для", "в", "на", "no", "with", "without", "for", "in"}:
+        prefix.pop()
+    if not prefix:
+        raise ValueError(f"Название услуги не помещается в {limit} символов")
+    return " ".join(prefix) + suffix
+
+
 async def _prepare_request(label, func, *args, **kwargs):
     # Retry only preparation. A timeout during offerSave requires reconciliation.
     for attempt in range(2):
@@ -1872,11 +1930,19 @@ class _NoServiceType(ValueError):
     pass
 
 
+_BOT_SERVICE = re.compile(r"(?<![а-яё])бот(?:а|ов|ы|у|е|ам)?\b|@[a-z0-9_]*bot\b|\bbots?\b", re.I)
+_BOT_START = re.compile(r"(?:старт|запуск)\w*\s+(?:в\s+)?бот\w*|bot starts?|start(?:ing)? bots?", re.I)
+_AD_TYPE = re.compile(r"реклама|advertising|ads", re.I)
+
+
+def _bot_referrals(item):
+    return bool(_BOT_SERVICE.search(" ".join(str(item.get(k) or "") for k in ("name", "category", "description", "desc"))))
+
+
 def _fallback_type(field, item, referral):
     options = field["options"]
     source = _normalize(item.get("name"))
-    exact = []
-    other = []
+    exact, starts, other, ads = [], [], [], []
     for option in options:
         label = _normalize(option["label"])
         if re.fullmatch(r"(?:другое|другие|прочее|прочие|иная|иные|other|others)(?: услуги| услуга| services?)?", label):
@@ -1884,14 +1950,20 @@ def _fallback_type(field, item, referral):
         elif referral:
             if _REFERRAL.search(label):
                 exact.append(option)
+            elif _bot_referrals(item):
+                if _BOT_START.fullmatch(label):
+                    starts.append(option)
+                elif _AD_TYPE.fullmatch(label):
+                    ads.append(option)
         elif len(label) >= 3 and re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", source):
             exact.append(option)
-    if len(exact) == 1:
-        return exact[0]["value"]
-    if len(other) == 1:
-        return other[0]["value"]
+    for group in (exact, starts, other, ads):
+        if len(group) == 1:
+            return group[0]["value"]
+        if group:
+            break
     labels = ", ".join(o["label"] for o in options)
-    raise _NoServiceType(f"нет однозначного типа для {source[:42]} · варианты: {labels[:90]}")
+    raise _NoServiceType(f"нет однозначного типа для {source[:42]} · варианты: {labels}")
 
 
 async def _classify(cfg, item, section, fields, lot):
@@ -1911,11 +1983,14 @@ async def _classify(cfg, item, section, fields, lot):
 Если подписка лишь условие привлечения реферала, выбирай рефералов. Выбирай только из options.
 Верни {"params":{"p1":"value"}} с точными ключами fields и значениями value. Если точной категории нет,
 можно выбрать «Другое» или «Прочее». Если нет подходящего варианта, верни {"skip":true}."""
+    if referral and _bot_referrals(item):
+        task += (" Для рефералов ботов при отсутствии точного типа выбирай по порядку: "
+                 "Запуски ботов, Другое/Прочее, Реклама. Никогда не выбирай подписчиков.")
     for attempt in range(2):
         if _stop_bulk.is_set():
             return {}
         answer = await _prepare_request("ИИ, тип услуги", _ask, cfg, task, context)
-        if answer.get("skip") and not attempt:
+        if answer.get("skip") and not attempt and not (referral and _bot_referrals(item)):
             context["correction"] = ("Проверь повторно основной результат услуги. Выбери точный тип "
                                      "или общий вариант Другое/Прочее, если он доступен.")
             continue
@@ -1928,11 +2003,16 @@ async def _classify(cfg, item, section, fields, lot):
                     raw = raw[0]
                 try:
                     if raw is None or not str(raw).strip():
-                        raise ValueError(f"Укажи тип услуги для {key}")
+                        if referral and _bot_referrals(item):
+                            raw = _fallback_type(field, item, True)
+                        else:
+                            raise ValueError(f"Укажи тип услуги для {key}")
                     value = _option(field, raw)
                     label = next(o["label"] for o in field["options"] if o["value"] == value)
                     if referral and not _REFERRAL.search(label):
-                        if _FOLLOWERS.search(label) or any(_REFERRAL.search(o["label"]) for o in field["options"]):
+                        if _bot_referrals(item):
+                            value = _fallback_type(field, item, True)
+                        elif _FOLLOWERS.search(label) or any(_REFERRAL.search(o["label"]) for o in field["options"]):
                             raise ValueError(f"{key}: рефералы не являются подписчиками. Выбери вариант для рефералов")
                 except ValueError:
                     if not attempt:
@@ -2082,10 +2162,15 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
 В описании укажи минимальный заказ из service.min и продажу за 1 шт. Сохрани все реальные гарантии,
 сроки и ограничения услуги. Не переноси факты, ссылки, контакты, цену и обещания из образца.
 Если раздел не подходит, верни {"skip":true}."""
+    frame_size = _title_length(_render(layouts["title"], slots["title"])) - sum(
+        _title_length(v) for v in slots["title"].values())
+    budgets = {lang: max(1, limits[f"fields[summary][{lang}]"] - frame_size) for lang in ("ru", "en")}
+    task += " Суммарная длина всех строк массива title для каждого языка ограничена title_budget."
     skeleton = {field: [""] * len(keys) for field, keys in slots.items()}
     data = {"service": item, "section": nodes[node], "output_template": {"ru": skeleton, "en": skeleton},
             "example": {"title": title_sample, "desc": desc_sample},
-            "slots": {field: list(group.values()) for field, group in slots.items()}, "limits": limits}
+            "slots": {field: list(group.values()) for field, group in slots.items()},
+            "title_budget": budgets, "limits": limits}
     if correction and not amount_rejected:
         data["correction"] = _failure(correction)
         task += " Исправь отмеченные FunPay поля. Для слишком длинного заголовка используй краткие формулировки в каждом блоке."
@@ -2118,6 +2203,8 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
                 minimum = item["min"]
                 if "min" not in limit_rows.values() and not re.search(rf"(?:мин(?:им\w*|\.)?|от\b|min\w*|from\b)[^\d\n]{{0,35}}{minimum}(?!\d)", desc, re.I):
                     desc += f"\nМин. заказ — {minimum} шт." if lang == "ru" else f"\nMinimum order — {minimum} units."
+                title = _fit_title(title, layouts["title"], fragments["title"],
+                                   limits[f"fields[summary][{lang}]"], item["network"])
                 for field, value in (("summary", title), ("desc", desc)):
                     key = f"fields[{field}][{lang}]"
                     if len(value) > limits[key]:
@@ -2128,7 +2215,9 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
                 if attempt:
                     counts = ", ".join(f"{key} {sum(bool(v) for v in group.values())}/{len(group)}"
                                        for key, group in fragments.items())
-                    raise _AIResponseError(f"ИИ, текст {lang.upper()}: {exc} ({counts})") from exc
+                    # A readable lot with a validation error is not an API outage.
+                    error = ValueError if any(fragments["title"].values()) or any(fragments["desc"].values()) else _AIResponseError
+                    raise error(f"ИИ, текст {lang.upper()}: {exc} ({counts})") from exc
                 if _stop_bulk.is_set():
                     return
                 # Ask for only the failed language, using a flat structure this time.
@@ -2384,7 +2473,7 @@ async def _publish_all(chat, cfg, items):
 
     def live(stage):
         details = issues[-3:] + [f"#{sid} · {reason}" for sid, (_, reason) in list(unresolved.items())[-2:]]
-        return "\n".join([summary(), stage, *details])
+        return "\n".join([summary(), stage, *details])[:3100]
 
     async def reconcile():
         global _progress
