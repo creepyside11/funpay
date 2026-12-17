@@ -8,6 +8,7 @@ import io
 import hmac
 import json
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -18,7 +19,8 @@ from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakValueDictionary
 
 from aiohttp import web
-from FunPayAPI.common.chat_media import safe_chat_image, text_chat_image
+from bs4 import BeautifulSoup
+from FunPayAPI.common.chat_media import extract_avatar, safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
 
 if TYPE_CHECKING:
@@ -115,12 +117,13 @@ def load_orders(runtime, cursor=None):
                 "id": str(order.id),
                 "title": order.description,
                 "buyer": order.buyer_username,
+                "buyer_avatar": html_avatar(getattr(order, "html", "")),
                 "category": order.subcategory_name,
                 "status": order.status.name.lower(),
                 "date": (
                     order.date if order.date.tzinfo else order.date.replace(tzinfo=MOSCOW)
                 ).isoformat(),
-                "price": float(order.price),
+                "price": float(order.price) if math.isfinite(order.price) else None,
                 "currency": order.currency.name,
             }
             for order in orders
@@ -151,6 +154,63 @@ def message_time(raw):
         return match[0].zfill(5) if match else None
 
 
+def html_avatar(html):
+    return extract_avatar(BeautifulSoup(html, "lxml")) if html else None
+
+
+_ORDER_HASH = re.compile(r"#([a-zA-Z0-9_-]{4,40})(?![a-zA-Z0-9_-])")
+_ORDER_PATH = re.compile(r"/orders/([a-zA-Z0-9_-]{4,40})/?$")
+
+
+def chat_order_id(message):
+    if message.author_id != 0:
+        return None
+    html = getattr(message, "html", "")
+    if html:
+        for link in BeautifulSoup(html, "lxml").select('[role="alert"] a[href]'):
+            href = safe_chat_image(link["href"])
+            if href and urlsplit(href).hostname in ("funpay.com", "www.funpay.com"):
+                if match := _ORDER_PATH.fullmatch(urlsplit(href).path):
+                    return match[1]
+    match = _ORDER_HASH.search(message.text or "")
+    return match[1] if match else None
+
+
+def chat_deals(account, chat_id, messages, after=None):
+    """Enrich only trusted FunPay notices in this conversation, in one bounded request."""
+    references = {}
+    for message in sorted(messages, key=lambda msg: msg.id, reverse=True):
+        if after is not None and message.id <= after:
+            break
+        if key := chat_order_id(message):
+            references[message.id] = key
+    wanted = list(dict.fromkeys(references.values()))[:10]
+    if not wanted:
+        return {}
+    try:
+        # Keep the existing chat usable if order details are unavailable.
+        orders = account.get_orders_by_ids(*wanted, include_review=False)
+    except Exception as exc:
+        logger.info("Mini App chat order enrichment unavailable (%s)", type(exc).__name__)
+        return {}
+    people = {str(m.author_id) for m in messages if m.author_id not in (0, account.id)}
+    people.update(str(peer) for m in messages if (peer := getattr(m, "interlocutor_id", None))
+                  and peer != account.id)
+    result = {}
+    for message_id, key in references.items():
+        order = orders.get(key)
+        if not order:
+            continue
+        members = {str(order.buyer_id), str(order.seller_id)}
+        owner = str(account.id)
+        expected = "users-" + "-".join(sorted(members, key=int))
+        same_chat = (str(order.chat_id) == str(chat_id)
+                     or (str(order.chat_id) == expected and bool((members - {owner}) & people)))
+        if owner in members and same_chat and math.isfinite(order.sum):
+            result[message_id] = {"id": key, "price": order.sum, "currency": order.currency.name}
+    return result
+
+
 def message_data(message, account_id):
     text = message.text or ""
     original = getattr(message, "image_link", None)
@@ -175,10 +235,10 @@ def edit_lot(account, lot_id, body):
     values = {"price": fields.price, "active": fields.active}
     if not fields.auto_delivery and fields.amount is not None:
         values["amount"] = fields.amount
-    for field, key in (("title_ru", "fields[summary][ru]"), ("description_ru", "fields[desc][ru]"),
-                       ("title_en", "fields[summary][en]"), ("description_en", "fields[desc][en]")):
-        if key in fields.fields:
-            values[field] = getattr(fields, field)
+    # LotFields already normalizes missing localized controls to empty strings,
+    # and renew_fields writes the canonical summary/description keys on save.
+    for field in ("title_ru", "description_ru", "title_en", "description_en"):
+        values[field] = getattr(fields, field) or ""
     if "changes" not in body:
         return {"values": values, "currency": fields.currency.name}
     changes = body["changes"]
@@ -322,7 +382,8 @@ class Dashboard:
             chats = await asyncio.to_thread(account.get_chats, True)
             return {"chats": [
                 {"id": str(chat.id), "name": chat.name or str(chat.id),
-                 "text": chat.last_message_text or "Изображение", "unread": chat.unread}
+                 "text": chat.last_message_text or "Изображение", "unread": chat.unread,
+                 "avatar": html_avatar(getattr(chat, "html", ""))}
                 for chat in sorted(chats.copy().values(), key=lambda c: c.node_msg_id, reverse=True)
             ]}
         if action in ("history", "send", "image"):
@@ -333,9 +394,12 @@ class Dashboard:
             if action == "history":
                 before = positive_id(body["before"]) if body.get("before") else None
                 messages = await asyncio.to_thread(account.get_chat_history, chat_id, before, chat.name)
+                messages = sorted((m for m in messages if before is None or m.id < before), key=lambda m: m.id)
+                after = positive_id(body["after"]) if body.get("after") else None
+                deals = await asyncio.to_thread(chat_deals, account, chat_id, messages, after)
                 return {"messages": [
-                    message_data(m, account.id) for m in sorted(messages, key=lambda m: m.id)
-                    if before is None or m.id < before
+                    {**message_data(m, account.id), **({"deal": deals[m.id]} if m.id in deals else {})}
+                    for m in messages
                 ]}
             if action == "send":
                 text = body.get("text")

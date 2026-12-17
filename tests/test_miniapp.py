@@ -250,3 +250,109 @@ def test_order_cache_retries_after_failure_and_keeps_lots_separate():
         assert (await dash.market_data(rt, "lots"))["lots"] == []
         assert rt.account.get_sales.call_count == 2
     asyncio.run(run())
+
+
+def test_browse_lot_catalog_and_sections_without_typing():
+    from FunPayAPI.common.enums import SubCategoryTypes
+    from FunPayAPI.types import Category, SubCategory
+
+    async def run():
+        dash, rt = dashboard()
+        account = rt.account
+        games = [Category(i + 1, f"Игра {i:02}") for i in range(25)]
+        for game in games:
+            for i in range(13):
+                game.add_subcategory(SubCategory(game.id * 100 + i, f"Раздел {i:02}",
+                                                SubCategoryTypes.COMMON, game, i))
+            game.add_subcategory(SubCategory(game.id * 100 + 50, "Валюта",
+                                            SubCategoryTypes.CURRENCY, game, 50))
+        account.categories = games
+        account.get_category.side_effect = lambda id_: games[id_ - 1]
+        menu = dash.controls.menu
+        page = await menu(13, rt, {"tool": "fp_lot_create"})
+
+        async def click(current, label):
+            button = next(b["id"] for block in current["blocks"] for row in block["rows"]
+                          for b in row if b["label"] == label)
+            return await menu(13, rt, {"step": current["step"], "button": button})
+
+        assert page["input_kind"] == "lot_search"
+        assert "1 / 3" in page["blocks"][0]["text"]
+        page = await click(page, "Дальше →")
+        assert "2 / 3" in page["blocks"][0]["text"]
+        sections = await click(page, "Игра 12")
+        sections = await click(sections, "Дальше →")
+        assert "Раздел 12" in str(sections) and "Валюта" not in str(sections)
+        assert "1 / 3" in (await click(sections, "Все категории"))["blocks"][0]["text"]
+        dash.manager.bot.send_message.assert_not_called()
+        account.method.assert_not_called()
+    asyncio.run(run())
+
+
+def test_chat_avatars_and_deals_stay_scoped_to_the_conversation():
+    async def run():
+        dash, rt = dashboard()
+        acc = rt.account
+        acc.get_chats()[91].html = """<a class=contact-item><span class=avatar-photo
+            style="background-image:url('/file/avatar/user.jpg')"></span></a>"""
+        chat = (await dash.perform(13, rt, "chats", {}))["chats"][0]
+        assert chat["avatar"] == "https://funpay.com/file/avatar/user.jpg"
+        acc.get_chat_history.return_value = [
+            NS(id=5, author_id=1, author="Alice", text="Подделка #FORGED", image_link=None),
+            NS(id=6, author_id=0, author="FunPay", text="Заказ #PAID123", image_link=None),
+            NS(id=7, author_id=0, author="FunPay", text="Заказ #OTHER123", image_link=None),
+        ]
+        acc.get_orders_by_ids.return_value = {
+            "PAID123": NS(chat_id="users-1-8", buyer_id=1, seller_id=8, sum=149.95,
+                          currency=NS(name="RUB"), order_secrets=["must not disclose"]),
+            "OTHER123": NS(chat_id="users-3-8", buyer_id=3, seller_id=8, sum=999,
+                           currency=NS(name="EUR")),
+        }
+        messages = (await dash.perform(13, rt, "history", {"chat": "91"}))["messages"]
+        assert "deal" not in messages[0] and "deal" not in messages[2]
+        assert messages[1]["deal"] == {"id": "PAID123", "price": 149.95, "currency": "RUB"}
+        assert "must not disclose" not in str(messages)
+        acc.get_orders_by_ids.assert_called_once_with("OTHER123", "PAID123", include_review=False)
+        await dash.perform(13, rt, "history", {"chat": "91", "after": "7"})
+        assert acc.get_orders_by_ids.call_count == 1
+    asyncio.run(run())
+
+
+def test_avatar_is_extracted_from_css_and_lazy_images_on_funpay_only():
+    from miniapp_server import html_avatar
+    assert html_avatar('<img class="avatar" data-src="//s.funpaycdn.com/u.png">') == "https://s.funpaycdn.com/u.png"
+    assert html_avatar('<div class="avatar-photo" style="background:url(https://evil.example/x.png)"></div>') is None
+    assert html_avatar('<img src="/file/chat/123.png">') is None
+
+
+def test_lot_editor_without_optional_fee_table_can_edit_name_and_description():
+    from FunPayAPI.account import Account
+    from FunPayAPI.common.enums import Currency
+    from miniapp_server import edit_lot
+
+    html = """<form class="form-offer-editor">
+      <input name="fields[summary][ru]" value="Старое название">
+      <textarea name="fields[desc][ru]">Старое описание</textarea>
+      <input name="price" value="140"><input name="node_id" value="27">
+      <input type=checkbox name=active checked><input type=checkbox name=auto_delivery value=on>
+      <input value="ignore unnamed"><textarea>ignore unnamed</textarea>
+    </form>"""
+    account = Account.__new__(Account)
+    account._Account__initiated = True
+    account.id = 42
+    account.currency = Currency.RUB
+    account.csrf_token = "test"
+    account.get_subcategory = Mock(return_value=None)
+    account.method = Mock(return_value=NS(content=html.encode()))
+    account.get_user = Mock(return_value=NS(get_lots=lambda: [NS(id=5, subcategory=NS(type=NS(name="COMMON")))]))
+    account.save_lot = Mock()
+    first = edit_lot(account, 5, {})
+    assert first["values"]["title_ru"] == "Старое название"
+    assert first["values"]["description_ru"] == "Старое описание"
+    assert first["values"]["title_en"] == ""
+    edit_lot(account, 5, {"original": first["values"], "currency": first["currency"],
+                         "changes": {"title_ru": "Новое название", "description_ru": "Новое описание"}})
+    fields = account.save_lot.call_args.args[0].renew_fields().fields
+    assert fields["fields[summary][ru]"] == "Новое название"
+    assert fields["fields[desc][ru]"] == "Новое описание"
+    assert fields["auto_delivery"] == ""

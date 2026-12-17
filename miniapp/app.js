@@ -78,6 +78,23 @@
     return node;
   }
 
+  function avatar(name, url, css = "") {
+    const node = element("span", "avatar person-avatar " + css,
+      (Array.from(String(name || "").trim())[0] || "?").toUpperCase());
+    node.setAttribute("aria-hidden", "true");
+    if (typeof url === "string" && (/^https:\/\//i.test(url) || (demo && url === "/miniapp/brand.svg"))) {
+      const photo = element("img");
+      photo.alt = "";
+      photo.loading = "lazy";
+      photo.decoding = "async";
+      photo.referrerPolicy = "no-referrer";
+      photo.onerror = () => photo.remove();
+      photo.src = url;
+      node.append(photo);
+    }
+    return node;
+  }
+
   function money(price, currency) {
     if (price == null || !Number.isFinite(Number(price))) return "—";
     const sign = currencySigns[currency] || "";
@@ -111,7 +128,7 @@
     const pairs = isOrder ? [
       ["Номер", "#" + item.id], ["Статус", labels[item.status] || "Неизвестен"],
       ["Покупатель", item.buyer || "—"], ["Раздел", item.category || "—"],
-      ["Оплата", money(item.price, item.currency)], ["Дата", dateLabel(item.date, formatDate)],
+      ["Сумма сделки", money(item.price, item.currency)], ["Дата", dateLabel(item.date, formatDate)],
     ] : [
       ["Лот", "#" + item.id], ["Категория", item.category || "—"],
       ["Раздел", item.section || "—"], ["Цена", money(item.price, item.currency)],
@@ -124,7 +141,9 @@
       row.append(element("dt", "", label), element("dd", "", value));
       description.append(row);
     }
-    detail.replaceChildren(tile(isOrder ? "bag" : "box", isOrder ? "violet" : "blue"), heading, description);
+    detail.replaceChildren(isOrder && item.buyer
+      ? avatar(item.buyer, item.buyer_avatar)
+      : tile(isOrder ? "bag" : "box", isOrder ? "violet" : "blue"), heading, description);
     const url = publicLink(kind, item.id, item.kind);
     if (url) {
       const link = element("a", "button button-primary", "Открыть на FunPay");
@@ -158,11 +177,12 @@
       const form = element("form","menu-input");
       const labels = {
         price:"Цена продавца · " + currency, active:"Лот активен", amount:"Остаток",
-        title_ru:"Название", description_ru:"Описание", title_en:"Название на английском",
-        description_en:"Описание на английском"
+        title_ru:"Название (RU)", description_ru:"Описание (RU)", title_en:"Название (EN)",
+        description_en:"Описание (EN)"
       };
-      for (const [key,label] of Object.entries(labels)) {
+      for (const key of ["title_ru", "description_ru", "title_en", "description_en", "price", "amount", "active"]) {
         if (!Object.hasOwn(values,key)) continue;
+        const label = labels[key];
         const field = element("label","",label);
         const input = element(key.startsWith("description") ? "textarea" : "input");
         input.name = key;
@@ -170,6 +190,8 @@
           input.type = "checkbox"; input.checked = values[key];
         } else {
           input.value = values[key] ?? "";
+          if (key.startsWith("title") || key.startsWith("description")) input.maxLength = 12000;
+          if (key.startsWith("description")) input.rows = 4;
           if (["price","amount"].includes(key)) {
             input.type = "number"; input.min = key === "amount" ? "0" : "0.000001";
             input.step = key === "amount" ? "1" : "any";
@@ -216,7 +238,8 @@
     );
     const side = element("span", "row-right");
     side.append(element("span", "row-value", money(order.price, order.currency)), orderStatus(order));
-    button.append(tile("bag", order.status === "paid" ? "amber" : "violet"), main, side);
+    button.append(order.buyer ? avatar(order.buyer, order.buyer_avatar)
+      : tile("bag", order.status === "paid" ? "amber" : "violet"), main, side);
     button.addEventListener("click", () => showDetail(order, "orders"));
     return button;
   }
@@ -536,7 +559,7 @@
         for (const block of result.blocks) {
           content.append(element("p","menu-text",block.text));
           for (const row of block.rows) {
-            const group = element("div","menu-row");
+            const group = element("div", "menu-row");
             for (const item of row) group.append(button(item.label, () => step({step:result.step, button:item.id})));
             content.append(group);
           }
@@ -550,7 +573,8 @@
           const form = element("form","menu-input");
           const secret = result.input_kind === "secret";
           const stock = result.input_kind === "private-multiline";
-          const input = element(secret ? "input" : "textarea");
+          const input = element(secret || result.input_kind === "lot_search" ? "input" : "textarea");
+          if (result.input_kind === "lot_search") input.type = "search";
           if (secret) input.type = "password";
           if (stock) input.classList.add("private-plugin-input");
           input.maxLength = 12000;
@@ -558,12 +582,14 @@
           input.autocapitalize = "none";
           input.spellcheck = false;
           input.required = true;
-          input.placeholder = secret ? "Введите секретное значение" : stock ? "Добавьте позиции, по одной на строку" : "Введите значение";
+          input.placeholder = result.input_kind === "lot_search" ? "Найти игру или сервис"
+            : secret ? "Введите секретное значение" : stock ? "Добавьте позиции, по одной на строку" : "Введите значение";
           input.setAttribute("aria-label", input.placeholder);
-          const submit = element("button","button button-primary","Продолжить");
+          const submit = element("button","button button-primary",result.input_kind === "lot_search" ? "Найти" : "Продолжить");
           form.append(input, submit);
           form.onsubmit = e => { e.preventDefault(); if (input.value.trim()) step({step:result.step,text:input.value}); };
-          content.append(form);
+          if (result.input_kind === "lot_search") content.prepend(form);
+          else content.append(form);
         }
         if (!content.childElementCount) content.append(element("p","menu-text","Ответ не получен. Проверьте состояние в боте."));
         if (start.tool === "plugin") {
@@ -595,7 +621,7 @@
       const node = button("", () => openChat(chat), "order-row chat-row");
       const summary = element("span");
       summary.append(element("strong","row-title",chat.name),element("span","row-meta",chat.text));
-      node.append(element("span","avatar",chat.name[0].toUpperCase()),summary);
+      node.append(avatar(chat.name, chat.avatar),summary);
       if (chat.unread) node.append(element("span","status on","Новое"));
       else node.append(icon("arrow"));
       return node;
@@ -604,7 +630,7 @@
 
   function openChat(chat) {
     const c = conversation = { chat, messages:new Map(), loading:false, sending:false };
-    byId("thread-name").textContent = chat.name;
+    byId("thread-name").replaceChildren(avatar(chat.name, chat.avatar), element("span", "", chat.name));
     byId("reply").value = "";
     byId("photo").value = "";
     byId("older").hidden = true;
@@ -629,6 +655,18 @@
       }
       bubble.append(meta);
       if (m.text && m.text !== m.image) bubble.append(element("p","",m.text));
+      if (m.deal) {
+        const card = element("div", "chat-deal");
+        card.append(element("span", "", "Сумма сделки · #" + m.deal.id),
+          element("strong", "", money(m.deal.price, m.deal.currency)));
+        const url = publicLink("orders", m.deal.id);
+        if (url) {
+          const link = element("a", "text-link", "На FunPay");
+          link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+          card.append(link);
+        }
+        bubble.append(card);
+      }
       if (m.image && (/^https:\/\//i.test(m.image) || (demo && m.image === "/miniapp/brand.svg"))) {
         const link = element("a","chat-image");
         link.href = m.image;
@@ -664,13 +702,16 @@
     c.loading = true;
     const before = older ? [...c.messages.keys()].sort((a,b)=>Number(a)-Number(b))[0] : undefined;
     try {
-      const messages = demo ? demoMessages.get(c.chat.id) : (await api("history", {chat:c.chat.id, before})).messages;
+      const after = !older && c.messages.size
+        ? [...c.messages.keys()].sort((a,b)=>Number(b)-Number(a))[0] : undefined;
+      const messages = demo ? demoMessages.get(c.chat.id) : (await api("history", {chat:c.chat.id, before, after})).messages;
       if (conversation !== c) return;
       const list = byId("timeline");
       const stick = !c.messages.size || list.scrollHeight - list.scrollTop - list.clientHeight < 60;
       if (!c.messages.size || older) byId("older").hidden = demo || !messages.length;
       messages.forEach(m => {
         if (!m.time) m.time = c.messages.get(m.id)?.time;
+        if (!m.deal) m.deal = c.messages.get(m.id)?.deal;
         c.messages.set(m.id,m);
       });
       displayMessages(c,stick,older);

@@ -57,3 +57,22 @@ def extract_chat_image(parser):
                 if url and url not in urls:
                     urls.append(url)
     return tuple(urls), name, bool(nodes)
+
+
+# FunPay uses CSS background images in the contact and buyer lists, and may
+# use an <img> (including a lazy-loaded one) on some pages.
+_AVATAR_SELECTOR = ".avatar-photo, .media-user-avatar, .contact-item-avatar, .chat-avatar, .avatar, img.media-object"
+_BACKGROUND_URL = re.compile(r"""url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"]+))\s*\)""", re.I)
+
+
+def extract_avatar(parser):
+    for node in parser.select(_AVATAR_SELECTOR):
+        children = [node, *node.select(".avatar-photo, img")]
+        for item in reversed(children):
+            for attr in ("data-original", "data-src", "data-lazy-src", "src"):
+                if url := safe_chat_image(item.get(attr)):
+                    return url
+            if match := _BACKGROUND_URL.search(item.get("style") or ""):
+                if url := safe_chat_image(next(v for v in match.groups() if v is not None)):
+                    return url
+    return None

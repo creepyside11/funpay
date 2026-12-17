@@ -239,5 +239,8 @@ class Controls:
         if len(self.flows) >= 128:
             self.flows.pop(next(iter(self.flows)))
         self.flows[uid] = flow
+        input_kind = prompt_kind(flow, panel.blocks)
+        if flow.prompt and await flow.context.get_state() == bot.FunPayLotCreateState.game_search.state:
+            input_kind = "lot_search"
         return {"blocks": panel.blocks, "alerts": panel.alerts,
-                "step": flow.token, "prompt": flow.prompt, "input_kind": prompt_kind(flow, panel.blocks)}
+                "step": flow.token, "prompt": flow.prompt, "input_kind": input_kind}

@@ -6637,18 +6637,61 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 [("🚀 Опубликовать лот", "fp_new_publish")], [("❌ Отмена", "menu")]]
         await send_lot_preview(target, state, "Публикация отправит лот на FunPay.", reply_markup=keyboard(rows))
 
-    @router.callback_query(F.data == "fp_lot_create")
-    async def funpay_lot_create_start(callback: CallbackQuery, state: FSMContext) -> None:
-        await callback.answer()
+    LOT_CATALOG_PAGE_SIZE = 12
+
+    def lot_menu_page(items, page, label, action, callback_prefix):
+        total = max(1, (len(items) + LOT_CATALOG_PAGE_SIZE - 1) // LOT_CATALOG_PAGE_SIZE)
+        page = min(max(0, page), total - 1)
+        offset = page * LOT_CATALOG_PAGE_SIZE
+        rows = [[(clipped(label(item), 52), action(item))]
+                for item in items[offset:offset + LOT_CATALOG_PAGE_SIZE]]
+        nav = []
+        if page > 0:
+            nav.append(("← Назад", f"{callback_prefix}:{page - 1}"))
+        if page + 1 < total:
+            nav.append(("Дальше →", f"{callback_prefix}:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        return rows, f"{page + 1} / {total}"
+
+    def lot_common_sections(account, category):
+        sections = category.get_subcategories() or [
+            section for section in getattr(account, "subcategories", [])
+            if getattr(section.category, "id", None) == category.id
+        ]
+        return [section for section in sections if section.type is types.SubCategoryTypes.COMMON]
+
+    async def show_lot_games(callback, state, page=0, edit=False):
         runtime = await require_runtime(callback.message, callback.from_user.id)
         if not runtime:
             return
-        await state.clear()
         await state.set_state(FunPayLotCreateState.game_search)
-        await callback.message.answer(
-            "➕ <b>Создание нового лота FunPay</b>\n\n"
-            "Введите название игры или категории для поиска (например: <code>Brawl Stars</code>, <code>Steam</code>, <code>Telegram</code>):"
-        )
+        account = runtime.account
+        games = sorted((category for category in account.categories if lot_common_sections(account, category)),
+                       key=lambda category: (category.name.casefold(), category.id))
+        rows, position = lot_menu_page(games, page, lambda item: item.name,
+                                      lambda item: f"fp_new_cat:{item.id}", "fp_new_games")
+        rows.append([("❌ Отмена", "menu")])
+        message = (f"➕ <b>Создание лота · категории · {position}</b>\n\n"
+                   "Выберите игру или сервис из списка. Можно листать страницы или искать по названию.")
+        if not games:
+            message = "Каталог пока не загрузился. Введите название игры или сервиса для поиска."
+        send = callback.message.edit_text if edit else callback.message.answer
+        await send(message, reply_markup=keyboard(rows))
+
+    @router.callback_query(F.data.startswith("fp_new_games:"))
+    async def funpay_lot_games_page(callback: CallbackQuery, state: FSMContext) -> None:
+        match = re.fullmatch(r"fp_new_games:(\d{1,6})", callback.data)
+        if not match:
+            return await callback.answer("Неверная страница.", show_alert=True)
+        await callback.answer()
+        await show_lot_games(callback, state, int(match[1]), edit=True)
+
+    @router.callback_query(F.data == "fp_lot_create")
+    async def funpay_lot_create_start(callback: CallbackQuery, state: FSMContext) -> None:
+        await callback.answer()
+        await state.clear()
+        await show_lot_games(callback, state)
 
     @router.message(FunPayLotCreateState.game_search, F.text)
     async def funpay_lot_game_search(message: Message, state: FSMContext) -> None:
@@ -6696,7 +6739,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 seen_ids.add(cat.id)
                 rows.append([(clipped(f"🎮 {cat.name}", 42), f"fp_new_cat:{cat.id}")])
 
-        rows.append([("❌ Отмена", "menu")])
+        rows.append([("Все категории", "fp_new_games:0"), ("❌ Отмена", "menu")])
 
         await message.answer(
             f"🔍 <b>Найдено разделов на FunPay по запросу «{html.escape(query)}»:</b>\n"
@@ -6706,42 +6749,34 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
 
     @router.callback_query(F.data.startswith("fp_new_cat:"))
     async def funpay_lot_cat_pick(callback: CallbackQuery, state: FSMContext) -> None:
-        cat_id_raw = callback.data.split(":", 1)[1]
+        await show_lot_sections(callback, state, callback.data.removeprefix("fp_new_cat:"), 0)
+
+    @router.callback_query(F.data.startswith("fp_new_sections:"))
+    async def funpay_lot_sections_page(callback: CallbackQuery, state: FSMContext) -> None:
+        match = re.fullmatch(r"fp_new_sections:(\d{1,18}):(\d{1,6})", callback.data)
+        if not match:
+            return await callback.answer("Неверная страница.", show_alert=True)
+        await show_lot_sections(callback, state, match[1], int(match[2]))
+
+    async def show_lot_sections(callback, state, category_id, page):
+        if not re.fullmatch(r"\d{1,18}", category_id):
+            return await callback.answer("Неверная категория.", show_alert=True)
         runtime = await require_runtime(callback.message, callback.from_user.id)
         if not runtime:
             return
-        cat_id = int(cat_id_raw)
+        cat_id = int(category_id)
         category = runtime.account.get_category(cat_id)
-        if not category:
-            await callback.answer("Категория не найдена", show_alert=True)
-            return
+        sections = lot_common_sections(runtime.account, category) if category else []
+        if not sections:
+            return await callback.answer("Нет доступных разделов для лотов.", show_alert=True)
         await callback.answer()
-        subcategories = []
-        if hasattr(category, "get_subcategories"):
-            subcategories = category.get_subcategories()
-        elif hasattr(category, "subcategories"):
-            subcategories = getattr(category, "subcategories", []) or []
-        if not subcategories:
-            # Fallback: поиск по всем известным подкатегориям аккаунта
-            all_subs = getattr(runtime.account, "subcategories", []) or []
-            subcategories = [s for s in all_subs if getattr(getattr(s, "category", None), "id", None) == cat_id]
-
-        # Оставляем стандартные подкатегории лотов
-        common_subs = [s for s in subcategories if getattr(s, "type", None) == types.SubCategoryTypes.COMMON]
-        target_subs = common_subs if common_subs else subcategories
-
-        if not target_subs:
-            await callback.answer("У категории нет доступных разделов для лотов", show_alert=True)
-            return
-
         await state.update_data(fp_cat_id=cat_id, fp_cat_name=str(category.name))
-        rows = [
-            [(clipped(str(sub.name), 45), f"fp_new_sub:{sub.id}")]
-            for sub in target_subs[:30]
-        ]
-        rows.append([("❌ Отмена", "menu")])
-        await callback.message.answer(
-            f"📁 <b>{html.escape(str(category.name))}</b>\n\nВыберите нужный раздел/подкатегорию:",
+        await state.set_state(FunPayLotCreateState.game_search)
+        rows, position = lot_menu_page(sections, page, lambda item: item.name,
+                                      lambda item: f"fp_new_sub:{item.id}", f"fp_new_sections:{cat_id}")
+        rows.append([("Все категории", "fp_new_games:0"), ("❌ Отмена", "menu")])
+        await callback.message.edit_text(
+            f"📁 <b>{html.escape(str(category.name))} · {position}</b>\n\nВыберите раздел для лота:",
             reply_markup=keyboard(rows),
         )
 

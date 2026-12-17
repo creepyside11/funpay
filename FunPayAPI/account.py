@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal, Any, Optional, IO
 
 import FunPayAPI.common.enums
 from FunPayAPI.common.utils import parse_currency, RegularExpressions, strip_invisible_suffix
-from .common.chat_media import extract_chat_image
+from .common.chat_media import extract_avatar, extract_chat_image
 from .types import PaymentMethod, CalcResult
 
 if TYPE_CHECKING:
@@ -1274,8 +1274,7 @@ class Account:
             username = username.text.strip() if hasattr(username, "text") else str(user_id)
         user_status = parser.find("span", {"class": "media-user-status"})
         user_status = user_status.text if user_status else ""
-        avatar_link = parser.find("div", {"class": "avatar-photo"}).get("style").split("(")[1].split(")")[0]
-        avatar_link = avatar_link if avatar_link.startswith("https") else f"https://funpay.com{avatar_link}"
+        avatar_link = extract_avatar(parser)
         banned = bool(parser.find("span", {"class": "label label-danger"}))
         user_obj = types.UserProfile(user_id, username, avatar_link, "Онлайн" in user_status or "Online" in user_status,
                                      banned, html_response)
@@ -1584,9 +1583,13 @@ class Account:
                 desc = div.select_one(".order-desc")
                 description = (desc.find("div") or desc).get_text(" ", strip=True)
                 tc_price = div.select_one(".tc-price").get_text(" ", strip=True)
-                price, currency = tc_price.rsplit(maxsplit=1)
-                price = float("".join(price.split()).replace(",", "."))
-                currency = parse_currency(currency)
+                price_match = re.fullmatch(r"([+-]?\d[\d\s.,]*?)\s*([A-Za-zА-Яа-я.]+|[₽$€¤])?", tc_price)
+                if not price_match:
+                    raise ValueError("Invalid sale price")
+                price = float("".join(price_match[1].split()).replace(",", "."))
+                currency_text = (price_match[2] or "").upper()
+                currency = (types.Currency.RUB if currency_text in {"РУБ", "РУБ."}
+                            else parse_currency(currency_text))
 
                 buyer_div = div.select_one(".media-user-name [data-href], .media-user-name a[href], .media-user-name[data-href]")
                 buyer_username = buyer_div.text
@@ -1824,33 +1827,43 @@ class Account:
         bs = bs.find("form", class_="form-offer-editor")
         result = {}
         result.update(
-            {field["name"]: field.get("value") or "" for field in bs.find_all("input")})
-        result.update({field["name"]: field.text or "" for field in bs.find_all("textarea")})
-        for field in bs.find_all("select"):
+            {field["name"]: field.get("value") or "" for field in bs.find_all("input", attrs={"name": True})
+             if field.get("type") != "checkbox" or field.get("value") is None})
+        result.update({field["name"]: field.text or "" for field in bs.find_all("textarea", attrs={"name": True})})
+        for field in bs.find_all("select", attrs={"name": True}):
             parent = field.find_parent(class_="form-group")
             if parent and "hidden" in parent.get("class", []):
                 continue
             opt = field.find("option", selected=True) or field.find("option")
             result[field["name"]] = opt["value"] if opt else ""
-        result.update({field["name"]: "on" for field in bs.find_all("input", {"type": "checkbox"}, checked=True)})
-        subcategory = self.get_subcategory(enums.SubCategoryTypes.COMMON, int(result.get("node_id", 0)))
+        result.update({field["name"]: "on" if field.has_attr("checked") else ""
+                       for field in bs.find_all("input", {"type": "checkbox", "name": True})})
+        subcategory = self.get_subcategory(enums.SubCategoryTypes.COMMON, int(result.get("node_id") or node_id or 0))
         self.csrf_token = result.get("csrf_token") or self.csrf_token
-        currency = utils.parse_currency(bs.find("span", class_="form-control-feedback").text)
-        if self.currency != currency:
+        feedback = bs.select_one(".form-control-feedback")
+        currency = utils.parse_currency(feedback.get_text(strip=True)) if feedback else self.currency
+        if self.currency != currency and currency is not types.Currency.UNKNOWN:
             self.currency = currency
-        bs_buyer_prices = bs.find("table", class_="table-buyers-prices").find_all("tr")
         payment_methods = []
-        for i, pm in enumerate(bs_buyer_prices):
-            pm_price, pm_currency = pm.find("td").text.rsplit(maxsplit=1)
-            pm_price = float(pm_price.replace(" ", ""))
-            pm_currency = parse_currency(pm_currency)
-            payment_methods.append(PaymentMethod(pm.find("th").text, pm_price, pm_currency, i))
-        # New-lot forms initially return an empty price; the bot sets the real
-        # price later in the creation flow. Use a harmless placeholder here.
-        calc_result = CalcResult(types.SubCategoryTypes.COMMON, subcategory.id, payment_methods,
-                                 _initial_lot_price(result.get("price")), None,
+        for i, pm in enumerate(bs.select(".table-buyers-prices tr")):
+            name, cell = pm.find("th"), pm.find("td")
+            if not name or not cell:
+                continue
+            try:
+                pm_price, pm_currency = cell.get_text(" ", strip=True).rsplit(maxsplit=1)
+                pm_price = float("".join(pm_price.split()).replace(",", "."))
+                payment_methods.append(PaymentMethod(name.get_text(strip=True), pm_price,
+                                                     parse_currency(pm_currency), i))
+            except ValueError:
+                continue
+        calc_result = CalcResult(types.SubCategoryTypes.COMMON, int(result.get("node_id") or node_id or 0),
+                                 payment_methods, _initial_lot_price(result.get("price")), None,
                                  types.Currency.UNKNOWN, currency)
-        db_amount = json.loads(html.unescape(bs.get("data-offer"))).get("amount")
+        try:
+            offer_meta = json.loads(html.unescape(bs.get("data-offer") or "{}"))
+            db_amount = offer_meta.get("amount") if isinstance(offer_meta, dict) else None
+        except ValueError:
+            db_amount = None
         return types.LotFields(lot_id, result, subcategory, currency, calc_result, db_amount)
 
     def get_chip_fields(self, subcategory_id: int) -> types.ChipFields:
