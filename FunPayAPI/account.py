@@ -2381,9 +2381,19 @@ class Account:
         fields = {key: types.LotField(key, value["value"], value["name"], value["field_type_id"])
                   for key, value in type_data.get("fields", {}).items()}
 
-        return types.Order(id_, status, subcategory, server, side,
+        order = types.Order(id_, status, subcategory, server, side,
                            fields, amount, price, currency, player, buyer_id, buyer_username,
                            seller_id, seller_username, chat_id, review, secrets, locale)
+        lot_candidates = {int(value) for source in (order_data, type_data)
+                          for key in ("offer_id", "lot_id")
+                          if isinstance((value := source.get(key)), (int, str))
+                          and re.fullmatch(r"[1-9][0-9]{0,17}", str(value))}
+        if len(lot_candidates) == 1:
+            order.lot_id = next(iter(lot_candidates))
+        elif lot_candidates:
+            # Delivery code distinguishes ambiguous IDs from an absent ID.
+            order.lot_id_ambiguous = True
+        return order
 
     @staticmethod
     def chat_id_private(chat_id: int | str):

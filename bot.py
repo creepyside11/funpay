@@ -109,6 +109,7 @@ PLAYEROK_PLUGIN_DOCUMENTATION_PATH = Path(__file__).with_name(
 AUTO_LOTS_PLUGIN_UUID = "77b095e0-13a1-4e12-9c52-3a7b83a89b11"
 ADVANCED_STATS_PLUGIN_UUID = "c55a4072-eab8-4d87-8f17-b111e4b8bb22"
 STATUS_PLUGIN_UUID = "b19339bb-8f13-49cb-a4c1-0d3a55e1cc33"
+PRIVATE_CHANNEL_DELIVERY_PLUGIN_UUID = "34829fb2-dd95-48e4-8be3-adccdf5d9cee"
 TELEGRAM_CHANNEL_BOOST_PLUGIN_UUID = "3f4874b9-0797-4d4a-aba6-c69aa63b2e08"
 LIS_SKINS_PLUGIN_UUID = "afc83ac9-668d-43e3-88ca-6c375864fcc6"
 AUTO_SMM_PLUGIN_UUID = "6a76248a-f44d-4fc3-98d5-d40c0a2663b7"
@@ -170,6 +171,13 @@ READY_PLUGINS = (
         "Статус продавца в чатах FunPay",
         "Позволяет задать собственный текст статуса. Покупатель отправляет в личном чате "
         "FunPay команду #status и мгновенно получает настроенный ответ.",
+    ),
+    ReadyPluginSpec(
+        PRIVATE_CHANNEL_DELIVERY_PLUGIN_UUID, "PrivateChannelDelivery.py", "Private Channel Delivery", "0.1.0",
+        "Передача приватного Telegram-канала после оплаты",
+        "Создаёт частный канал для привязанного лота, сверяет заявку покупателя, передаёт владельца "
+        "через Telegram 2FA и просит подтвердить заказ только после проверки передачи.",
+        source_file="PrivateChannelDelivery.py", builtin_settings=False,
     ),
     ReadyPluginSpec(
         TELEGRAM_CHANNEL_BOOST_PLUGIN_UUID,
