@@ -155,6 +155,9 @@
       link.append(icon("up"));
       detail.append(link);
     }
+    if (isOrder && !guest && data.account && confirmable(item)) {
+      detail.append(button("Подготовить обращение", () => prepareConfirmation(item), "button button-secondary confirmation-open"));
+    }
     if (!demo && data.account && (isOrder
       ? (!guest || can("refunds")) : (item.kind === "common" && can("edit_lots")))) {
       detail.append(button(isOrder ? "Управление заказом" : "Изменить лот", () => {
@@ -308,8 +311,108 @@
     return empty;
   }
 
+  const CONFIRMATION_AGE = 48 * 3600000;
+  let confirmationList = {orders:[], cursor:null, ready:false, loading:false, key:null, skipped:0, error:""};
+  const confirmationSheet = byId("confirmation-sheet"), confirmationBody = byId("confirmation-body");
+  function confirmable(order) {
+    return order.status === "paid" && Date.now() - Date.parse(order.date) > CONFIRMATION_AGE;
+  }
+  async function loadConfirmations(more = false, force = false) {
+    if (guest || !data.account) return;
+    const key = demo ? "demo" : data.account.key;
+    if (key !== confirmationList.key || force) {
+      confirmationList = {orders:[], cursor:null, ready:false, loading:false, key, skipped:0, error:""};
+    }
+    const current = confirmationList, cursor = more ? current.cursor : null;
+    if (current.loading || (more && !cursor) || (!more && current.ready)) return;
+    current.loading = true; current.error = ""; drawOrders();
+    try {
+      const result = demo ? { confirmations:data.orders.filter(confirmable), next_cursor:null, orders_skipped:0 }
+        : await api("confirmation",{operation:"list",cursor});
+      if (current !== confirmationList) return;
+      if (!Array.isArray(result.confirmations)) throw Error("Не удалось загрузить список. Повтори обновление.");
+      if (cursor && result.next_cursor === cursor) {
+        current.cursor = null;
+        throw Error("FunPay повторил страницу. Попробуй обновить список.");
+      }
+      const found = new Map((more ? current.orders : []).map(order=>[order.id,order]));
+      for (const order of result.confirmations) found.set(order.id,order);
+      current.orders = [...found.values()]; current.cursor = result.next_cursor;
+      current.skipped = (more ? current.skipped : 0) + (result.orders_skipped || 0);
+      current.ready = true;
+    } catch (e) { if (current === confirmationList) current.error = e.message; }
+    finally { if (current === confirmationList) { current.loading = false; drawOrders(); } }
+  }
+
+  async function prepareConfirmation(item) {
+    if (guest || !data.account || !confirmable(item)) return;
+    byId("detail").close();
+    byId("confirmation-title").textContent = "Подтверждение заказа";
+    byId("confirmation-order-tag").textContent = "ЗАКАЗ #" + item.id;
+    confirmationBody.replaceChildren(element("p","loading","Проверяю статус на FunPay…"));
+    confirmationSheet.showModal();
+    const key = data.account?.key;
+    try {
+      const info = demo ? {id:item.id,url:"",support:""} : await api("confirmation",{operation:"check",order:item.id});
+      if (!confirmationSheet.open || data.account?.key !== key) return;
+      const hint = element("p","confirmation-hint","FunPay проверит выполнение по переписке. Проверь, что товар уже передан или услуга выполнена. Само обращение не отправится.");
+      const form = element("form","confirmation-form");
+      const label = element("label","","Когда и как выполнен заказ?");
+      const details = element("textarea");
+      details.rows=4; details.required=true; details.maxLength=1200;
+      details.placeholder="Например: 15 декабря в 18:20 передал товар; это видно в чате заказа.";
+      label.append(details);
+      const ack = element("label","confirmation-ack");
+      const checked = element("input"); checked.type="checkbox"; checked.required=true;
+      ack.append(checked, element("span","","Подтверждаю, что заказ выполнен полностью"));
+      const create = element("button","button button-primary access-primary","Подготовить текст");
+      const error = element("p","access-error"); error.hidden=true; error.setAttribute("role","alert");
+      form.append(label,ack,create,error);
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (!checked.checked || !details.value.trim()) {
+          error.hidden=false; error.textContent="Опиши выполнение и отметь галочку."; return;
+        }
+        confirmationDraft(info,details.value.trim());
+      };
+      confirmationBody.replaceChildren(hint,form);
+    } catch(e) {
+      if(confirmationSheet.open) confirmationBody.replaceChildren(element("p","access-error",e.message));
+    }
+  }
+
+  function confirmationDraft(info, details) {
+    byId("confirmation-title").textContent = "Обращение готово";
+    const subject = "Покупатель не подтверждает заказ #" + info.id;
+    const linkLine = info.url ? "\nСсылка: " + info.url : "";
+    const message = "Здравствуйте! Прошу проверить выполнение заказа #" + info.id + " и помочь с подтверждением. Заказ выполнен, но покупатель ещё не подтвердил его." +
+      linkLine + "\n\nКогда и как выполнен заказ:\n" + details + "\n\nСпасибо.";
+    const status = element("p","confirmation-copy"); status.setAttribute("role","status");
+    function copy(text,node,message) {
+      return async () => {
+        try { await navigator.clipboard.writeText(text); status.textContent=message; }
+        catch { node.focus(); node.select(); status.textContent="Текст выделен. Скопируй его вручную."; }
+      };
+    }
+    const subjectLabel=element("label","confirmation-field","Тема"), bodyLabel=element("label","confirmation-field","Текст обращения");
+    const title=element("input"), body=element("textarea"); title.readOnly=true; title.value=subject; body.rows=7; body.readOnly=true; body.value=message;
+    subjectLabel.append(title); bodyLabel.append(body);
+    const actions=element("div","confirmation-actions");
+    actions.append(button("Скопировать тему",copy(subject,title,"Тема скопирована.")),
+                   button("Скопировать текст",copy(message,body,"Текст скопирован.")));
+    if (info.support === "https://funpay.com/support/ticket") {
+      const link=element("a","button button-primary access-primary","Открыть форму FunPay");
+      link.href=info.support; link.target="_blank"; link.rel="noopener noreferrer"; link.append(icon("up"));
+      actions.append(link);
+    }
+    confirmationBody.replaceChildren(element("p","confirmation-hint",demo
+      ? "Демонстрационный черновик, ничего не отправлено."
+      : "Вставь тему и текст в форму FunPay и отправь после проверки. При необходимости приложи скриншоты."),subjectLabel,bodyLabel,actions,status);
+  }
+
   function orderMatches(order) {
     const matchesStatus = orderFilter === "all" || order.status === orderFilter
+      || (orderFilter === "confirmation" && confirmable(order))
       || (orderFilter === "refund" && ["refunded", "partially_refunded"].includes(order.status));
     const query = byId("order-search").value.trim().toLowerCase().replace(/^#/, "");
     return matchesStatus && [order.title, order.buyer, order.id, order.category].some((value) =>
@@ -397,10 +500,26 @@
   }
 
   function drawOrders() {
+    const isConfirmation = orderFilter === "confirmation" && !guest;
+    byId("confirmation-filter").hidden = guest;
+    byId("confirmation-tip").hidden = !isConfirmation;
+    const more = byId("more-orders"), list = byId("orders-list");
+    if (isConfirmation) {
+      const state = confirmationList, orders = state.orders.filter(orderMatches);
+      const empty = state.error || (state.loading ? "Загрузка…" : state.cursor
+        ? "На загруженной странице таких заказов нет." : "Заказы старше 48 часов без подтверждения не найдены.");
+      renderRows(list, orders, orderRow, empty);
+      if (state.error && orders.length) list.append(element("p","access-error",state.error));
+      more.hidden=!state.cursor && !state.error;
+      more.disabled=state.loading;
+      more.textContent=state.error && !state.cursor ? "Повторить загрузку" : "Загрузить ещё";
+      byId("order-subtitle").textContent = "Ожидают подтверждения · " + state.orders.length +
+        (state.cursor || state.skipped ? " · список неполный" : "");
+      return;
+    }
     const orders = (data.orders || []).filter(orderMatches);
-    renderRows(byId("orders-list"), orders, orderRow, dataMessage(data.orders, "Заказы не найдены"));
-    byId("more-orders").hidden = !data.next_cursor;
-    byId("more-orders").disabled = !!paging;
+    renderRows(list, orders, orderRow, dataMessage(data.orders, "Заказы не найдены"));
+    more.hidden=!data.next_cursor; more.disabled=!!paging; more.textContent="Загрузить ещё";
     byId("order-subtitle").textContent = data.orders_skipped
       ? "Неполные данные · пропущено строк " + data.orders_skipped : "Последние продажи на FunPay";
   }
@@ -465,7 +584,8 @@
 
   function resetPrivate() {
     listVersion++;
-    for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet")]) if (modal.open) modal.close();
+    for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet"), confirmationSheet]) if (modal.open) modal.close();
+    confirmationList = {orders:[], cursor:null, ready:false, loading:false, key:null, skipped:0, error:""};
     quickRevision++; quickKey=null; quickData=[]; quickLoaded=false; quickLoading=false; quickError="";
     accessVersion++; accessData = null; accessLoading = false;
     conversation = null;
@@ -1249,7 +1369,14 @@
     document.querySelectorAll('a[href^="#"]').forEach(link => link.addEventListener("click", event => {
       if (link.hash.slice(1) === visiblePage) { event.preventDefault(); scrollTo(0,0); }
     }));
-    byId("more-orders").onclick = () => loadMore().catch(e => showNotice(e.message));
+    byId("more-orders").onclick = () => {
+      if (orderFilter === "confirmation" && !guest) {
+        return confirmationList.cursor ? loadConfirmations(true) : loadConfirmations(false,true);
+      }
+      return loadMore().catch(e => showNotice(e.message));
+    };
+    byId("confirmation-close").onclick = () => confirmationSheet.close();
+    confirmationSheet.onclose = () => confirmationBody.replaceChildren();
     byId("panel-close").onclick = () => panel.close();
     panel.onclose = async () => {
       panelVersion++;
@@ -1404,6 +1531,7 @@
 
   async function refresh() {
     if (fetching) return;
+    if (visiblePage === "orders" && !guest && orderFilter === "confirmation" && data.account) return loadConfirmations(false,true);
     if (visiblePage === "access" && data.account) return loadAccess(true);
     if (demo) {
       if (!data.account) data = demoData();
@@ -1485,6 +1613,7 @@
     if (thread.open) thread.close();
     if (panel.open) panel.close();
     if (inviteSheet.open) inviteSheet.close();
+    if (confirmationSheet.open) confirmationSheet.close();
     loadList();
     if (page === "access") void loadAccess(true);
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;
@@ -1510,7 +1639,11 @@
   window.addEventListener("hashchange", navigate);
   byId("order-search").addEventListener("input", drawOrders);
   byId("lot-search").addEventListener("input", drawLots);
-  bindFilter("order-filters", (value) => { orderFilter = value; drawOrders(); });
+  bindFilter("order-filters", (value) => {
+    if (guest && value === "confirmation") return;
+    orderFilter = value; drawOrders();
+    if (value === "confirmation") void loadConfirmations(false,true);
+  });
   bindFilter("lot-filters", (value) => { lotFilter = value; drawLots(); });
   byId("refresh").addEventListener("click", refresh);
   byId("return-to-bot").addEventListener("click", () => telegram?.close());

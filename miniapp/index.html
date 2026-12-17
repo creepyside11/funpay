@@ -7,9 +7,9 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="/miniapp/brand.svg?v=monogram-1">
   <title>FunPay · Кабинет продавца</title>
-  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=6">
+  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=7">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script defer src="/miniapp/app.js?v=dashboard-6"></script>
+  <script defer src="/miniapp/app.js?v=dashboard-7"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -131,7 +131,11 @@
             <button type="button" data-filter="paid" aria-pressed="false">Оплачены</button>
             <button type="button" data-filter="closed" aria-pressed="false">Закрыты</button>
             <button type="button" data-filter="refund" aria-pressed="false">Возвраты</button>
+            <button type="button" data-filter="confirmation" id="confirmation-filter" aria-pressed="false">Без подтверждения 48 ч+</button>
           </div>
+          <aside class="confirmation-tip" id="confirmation-tip" hidden><svg class="icon"><use href="#i-clock"/></svg><div>
+            <strong>Оплачены больше двух суток назад</strong><p>Возраст считается по дате заказа. Готовь обращение только если заказ выполнен.</p>
+          </div></aside>
           <div class="list" id="orders-list"></div>
           <button class="button button-secondary" id="more-orders" hidden>Загрузить ещё</button>
         </article>
@@ -239,6 +243,13 @@
       <button class="icon-button" id="invite-sheet-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
     <div id="invite-sheet-body"></div>
+  </dialog>
+  <dialog id="confirmation-sheet" class="detail invite-sheet confirmation-sheet" aria-labelledby="confirmation-title">
+    <div class="invite-sheet-head"><span class="access-icon"><svg class="icon"><use href="#i-bag"/></svg></span>
+      <div><p class="access-eyebrow" id="confirmation-order-tag">FUNPAY</p><h2 id="confirmation-title">Подтверждение заказа</h2></div>
+      <button class="icon-button" id="confirmation-close" type="button" aria-label="Закрыть обращение"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="confirmation-body" class="confirmation-body"></div>
   </dialog>
   <dialog id="thread" class="detail" aria-labelledby="thread-name">
     <div class="panel-head"><h2 id="thread-name"></h2><button class="icon-button" id="thread-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>

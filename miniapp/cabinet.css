@@ -211,3 +211,18 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
 .quick-form { margin:0; padding:13px 15px 17px; }
 .quick-form label { display:grid; gap:6px; font-size:14px; }
 .quick-form-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+
+.confirmation-tip { display:flex; gap:9px; margin:9px 0; padding:10px; align-items:flex-start;
+  border:1px solid #6b593f; background:#302a23; color:#ffe2ae; border-radius:11px; }
+.confirmation-tip .icon { width:17px; height:17px; flex:none; }
+.confirmation-tip strong { font-size:13px; }
+.confirmation-tip p,.confirmation-hint { margin:4px 0 0; font-size:13px; line-height:1.5; color:#c8d6e7; }
+.confirmation-open { margin-top:7px; }
+.confirmation-body { display:grid; overflow:auto; gap:10px; min-height:0; padding:14px; }
+.confirmation-form,.confirmation-field { display:grid; gap:8px; margin:0; font-size:14px; }
+.confirmation-form label:not(.confirmation-ack) { display:grid; gap:6px; }
+.confirmation-body textarea,.confirmation-field input { border:1px solid #435c74; background:#0f1b2a; color:var(--text); border-radius:10px; font-size:16px; padding:9px; }
+.confirmation-ack { display:flex; align-items:center; gap:8px; min-height:44px; }
+.confirmation-ack input { width:20px; height:20px; flex:none; accent-color:#8ce5cc; }
+.confirmation-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.confirmation-copy { color:#b3f5e1; margin:0; font-size:13px; }

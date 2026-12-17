@@ -21,6 +21,7 @@ from weakref import WeakValueDictionary
 from aiohttp import web
 from bs4 import BeautifulSoup
 import requests
+from FunPayAPI.common.enums import OrderStatuses
 from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("miniapp")
 MOSCOW = timezone(timedelta(hours=3))
 CACHE_SECONDS = 20
+CONFIRMATION_AGE = timedelta(hours=48)
+SUPPORT_TICKET = "https://funpay.com/support/ticket"
 MAX_REFRESHES = 6
 MAX_CACHED_ACCOUNTS = 64
 SETTINGS = (
@@ -81,6 +84,8 @@ def parse_public_url(value: str) -> str:
 
 
 def load_market_data(runtime: AccountRuntime, part="both") -> dict[str, Any]:
+    if part == "confirmations":
+        return load_confirmation_orders(runtime)
     account = runtime.account
     data = load_orders(runtime) if part != "lots" else {}
     if part == "orders":
@@ -107,11 +112,13 @@ def load_market_data(runtime: AccountRuntime, part="both") -> dict[str, Any]:
     return data
 
 
-def load_orders(runtime, cursor=None):
+def load_orders(runtime, cursor=None, *, paid_only=False):
     data = {"orders": None}
     skipped = []
     try:
-        cursor, orders, _, _ = runtime.account.get_sales(start_from=cursor, locale="ru", dashboard_skipped=skipped)
+        options = {"state": "paid", "include_closed": False, "include_refunded": False} if paid_only else {}
+        cursor, orders, _, _ = runtime.account.get_sales(start_from=cursor, locale="ru", dashboard_skipped=skipped,
+                                                        **options)
         data["orders_skipped"] = len(skipped)
         data["next_cursor"] = str(cursor) if cursor else None
         data["has_more_orders"] = bool(cursor)
@@ -136,6 +143,38 @@ def load_orders(runtime, cursor=None):
     except Exception as exc:
         logger.warning("Mini App sales failed (%s)", type(exc).__name__)
     return data
+
+
+def waiting_for_confirmation(date, *, now=None):
+    if not isinstance(date, datetime):
+        return False
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=MOSCOW)
+    return (now or datetime.now(timezone.utc)) - date > CONFIRMATION_AGE
+
+
+def load_confirmation_orders(runtime, cursor=None):
+    result = load_orders(runtime, cursor, paid_only=True)
+    orders = result.pop("orders")
+    result["confirmations"] = None if orders is None else [
+        order for order in orders
+        if order["status"] == "paid" and waiting_for_confirmation(datetime.fromisoformat(order["date"]))
+    ]
+    return result
+
+
+def confirmation_details(account, uid):
+    """Read-only recheck. An old purchase date is not proof of delivery."""
+    _, rows, _, _ = account.get_sales(id=uid, state="paid", include_closed=False,
+                                     include_refunded=False, locale="ru", dashboard_skipped=[])
+    match = next((row for row in rows if row.id == uid and row.status is OrderStatuses.PAID), None)
+    if not match or not waiting_for_confirmation(match.date):
+        raise ControlError("Этот заказ не найден среди оплаченных заказов старше 48 часов.")
+    order = account.get_order(uid, include_review=False)
+    if order.seller_id != account.id or order.id != uid or order.status is not OrderStatuses.PAID:
+        raise ControlError("Статус изменился или заказ не принадлежит этому аккаунту.")
+    return {"id": uid, "url": f"https://funpay.com/orders/{uid}/", "support": SUPPORT_TICKET}
+
 
 
 def positive_id(raw: Any) -> int:
@@ -589,7 +628,7 @@ class Dashboard:
         if action == "menu":
             result = await self.controls.menu(uid, runtime, body)
             if "tool" not in body:
-                for part in ("orders", "lots"):
+                for part in ("orders", "lots", "confirmations"):
                     self.market_cache.pop((id(runtime), part), None)
             return result
         account = runtime.account
@@ -603,6 +642,22 @@ class Dashboard:
             if not isinstance(cursor, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", cursor):
                 raise ControlError("Неверная страница заказов.")
             return await asyncio.to_thread(load_orders, runtime, cursor)
+        if action == "confirmation":
+            if runtime.telegram_id != uid:
+                raise ControlError("Обращения готовит только владелец аккаунта.")
+            if body.get("operation") == "list":
+                cursor = body.get("cursor")
+                if cursor is None:
+                    return await self.market_data(runtime, "confirmations")
+                if not isinstance(cursor, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", cursor):
+                    raise ControlError("Неверная страница заказов.")
+                return await asyncio.to_thread(load_confirmation_orders, runtime, cursor)
+            if body.get("operation") == "check":
+                order = body.get("order")
+                if not isinstance(order, str) or not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", order):
+                    raise ControlError("Неверный номер заказа.")
+                return await asyncio.to_thread(confirmation_details, account, order)
+            raise ControlError("Неизвестная операция.")
         if action == "chats":
             chats = await asyncio.to_thread(account.get_chats, True)
             return {"chats": [
@@ -773,7 +828,7 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies}", dashboard.api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation}", dashboard.api)
     app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise}", dashboard.shared_api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)

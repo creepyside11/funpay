@@ -636,3 +636,67 @@ def test_quick_replies_owner_only_and_scoped_to_active_account():
         rt.account.send_message.assert_not_called()
 
     asyncio.run(run())
+
+
+def test_confirmation_queue_filters_paging_and_exact_48h_boundary():
+    from datetime import datetime, timedelta, timezone
+    from FunPayAPI.common.enums import Currency, OrderStatuses
+    from miniapp_server import load_confirmation_orders, waiting_for_confirmation
+
+    now = datetime.now(timezone.utc)
+    assert not waiting_for_confirmation(now-timedelta(hours=48), now=now)
+    assert waiting_for_confirmation(now-timedelta(hours=48, seconds=1), now=now)
+    assert not waiting_for_confirmation(now+timedelta(days=8), now=now)
+
+    def order(ident, status, age):
+        return NS(id=ident, status=status, date=now-timedelta(hours=age), description="Лот", buyer_username="buyer",
+                  subcategory_name="Раздел", price=100, currency=Currency.RUB)
+
+    _, rt = dashboard()
+    rt.account.get_sales.return_value = ("NEXT", [
+        order("FP123A", OrderStatuses.PAID, 49), order("FP123B", OrderStatuses.PAID, 24),
+        order("FP123C", OrderStatuses.CLOSED, 99), order("FP123D", OrderStatuses.REFUNDED, 99),
+    ], None, {})
+    result = load_confirmation_orders(rt, "PREV")
+    assert [row["id"] for row in result["confirmations"]] == ["FP123A"]
+    assert result["next_cursor"] == "NEXT" and "orders" not in result
+    assert rt.account.get_sales.call_args.kwargs["state"] == "paid"
+    assert rt.account.get_sales.call_args.kwargs["start_from"] == "PREV"
+
+
+def test_confirmation_draft_rechecks_owner_status_and_age_without_sending():
+    from datetime import datetime, timedelta, timezone
+    from FunPayAPI.common.enums import OrderStatuses
+    from miniapp_server import confirmation_details
+
+    dash, rt = dashboard()
+    account = rt.account
+    ident = "TEST123"
+    sale = NS(id=ident, status=OrderStatuses.PAID, date=datetime.now(timezone.utc)-timedelta(days=3))
+    full = NS(id=ident, seller_id=account.id, status=OrderStatuses.PAID)
+    account.get_sales.return_value = (None, [sale], None, {})
+    account.get_order.return_value = full
+    result = confirmation_details(account, ident)
+    assert result == {"id":ident, "url":f"https://funpay.com/orders/{ident}/",
+                      "support":"https://funpay.com/support/ticket"}
+    for seller, status in [(account.id, OrderStatuses.CLOSED), (111, OrderStatuses.PAID)]:
+        full.seller_id, full.status = seller, status
+        with pytest.raises(ControlError):
+            confirmation_details(account, ident)
+    sale.date = datetime.now(timezone.utc)-timedelta(hours=1)
+    account.get_order.reset_mock()
+    with pytest.raises(ControlError):
+        confirmation_details(account, ident)
+    account.get_order.assert_not_called()
+    account.send_message.assert_not_called()
+
+    async def verify():
+        async def submit(body, owner=13):
+            request = make_mocked_request("POST", "/", headers={"Authorization":"tma "+signed(dash.secret, owner)},
+                                          match_info={"action":"confirmation"})
+            request.json = AsyncMock(return_value=dict(body,account="9"))
+            return await dash.api(request)
+        assert (await submit({"operation":"submit","order":ident})).status == 400
+        assert (await submit({"operation":"check","order":"/orders/Test#x"})).status == 400
+        assert (await submit({"operation":"list"},owner=77)).status == 409
+    asyncio.run(verify())
