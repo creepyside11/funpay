@@ -61,3 +61,17 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
   padding:8px 10px; border:1px solid #335078; border-radius:10px; }
 .chat-deal strong { white-space:nowrap; }
 .chat-deal a { font-size:.8rem; }
+
+
+#access-control { margin-bottom:8px; }
+.access-card { display:grid; gap:12px; padding:12px 0; }
+.access-fields { display:grid; gap:4px; padding:10px; min-width:0; border:1px solid #335078; border-radius:12px; }
+.access-fields legend { padding:0 6px; font-weight:650; }
+.access-fields label { display:flex; gap:10px; align-items:center; min-height:42px; }
+.access-fields input { flex:none; width:20px; height:20px; accent-color:#8bbcff; }
+.access-all { font-weight:700; border-bottom:1px solid #335078; padding-bottom:6px; }
+.access-card input[readonly] { width:100%; min-width:0; padding:10px; border-radius:8px; }
+.access-row { border-top:1px solid #335078; padding-top:10px; }
+#guest-label { font-weight:650; }
+.access-target { display:grid; gap:5px; }
+.access-target input { width:100%; min-width:0; padding:10px; border-radius:8px; }

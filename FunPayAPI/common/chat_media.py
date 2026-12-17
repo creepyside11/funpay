@@ -65,14 +65,53 @@ _AVATAR_SELECTOR = ".avatar-photo, .media-user-avatar, .contact-item-avatar, .ch
 _BACKGROUND_URL = re.compile(r"""url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"]+))\s*\)""", re.I)
 
 
-def extract_avatar(parser):
-    for node in parser.select(_AVATAR_SELECTOR):
-        children = [node, *node.select(".avatar-photo, img")]
-        for item in reversed(children):
-            for attr in ("data-original", "data-src", "data-lazy-src", "src"):
-                if url := safe_chat_image(item.get(attr)):
-                    return url
-            if match := _BACKGROUND_URL.search(item.get("style") or ""):
-                if url := safe_chat_image(next(v for v in match.groups() if v is not None)):
-                    return url
+_CUSTOM_AVATAR = re.compile(r"/s/avatar/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.](?:png|jpe?g|gif|webp|avif)", re.I)
+
+
+def safe_avatar(raw):
+    if url := safe_chat_image(raw):
+        return url
+    # Public custom avatars are served on this separate FunPay asset host.
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    if any(c.isspace() or ord(c) < 32 or c == "\\" for c in raw):
+        return None
+    try:
+        parts = urlsplit("https:" + raw if raw.startswith("//") else raw)
+        if (parts.scheme == "https" and parts.netloc.lower() == "sfunpay.com"
+                and _CUSTOM_AVATAR.fullmatch(parts.path)):
+            return parts.geturl()
+    except ValueError:
+        pass
     return None
+
+
+def is_default_avatar(url):
+    return not url or urlsplit(url).path == "/img/layout/avatar.png"
+
+
+def extract_avatar(parser):
+    default = None
+    for node in parser.select(_AVATAR_SELECTOR):
+        children = [node, *node.select(".avatar-photo, img, source")]
+        for item in reversed(children):
+            candidates = [item.get(attr) for attr in (
+                "data-original", "data-src", "data-lazy-src", "data-background-image",
+                "data-background", "data-bg", "src",
+            )]
+            for attr in ("data-srcset", "srcset"):
+                candidates.extend(
+                    chunk.strip().split()[0] for chunk in (item.get(attr) or "").split(",")
+                    if chunk.strip()
+                )
+            for match in _BACKGROUND_URL.finditer(item.get("style") or ""):
+                candidates.append(next(v for v in match.groups() if v is not None))
+            for raw in candidates:
+                if isinstance(raw, str) and (match := _BACKGROUND_URL.fullmatch(raw.strip())):
+                    raw = next(v for v in match.groups() if v is not None)
+                if url := safe_avatar(raw):
+                    if not is_default_avatar(url):
+                        return url
+                    default = url
+    return default

@@ -6,11 +6,12 @@ from typing import Any
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo
 
 import bot
 from miniapp_server import parse_public_url, start_dashboard
+import miniapp_sharing as sharing
 
 
 PLAYEROK_DISABLED_MESSAGE = "Playerok временно отключён"
@@ -132,6 +133,38 @@ def _install_dashboard() -> None:
         async def close_dashboard() -> None:
             if dashboard is not None:
                 await dashboard.cleanup()
+
+        def guest_button(row):
+            return InlineKeyboardButton(text="Кабинет · " + str(row["label"])[:40],
+                                         web_app=WebAppInfo(url=f'{url}?guest={row["id"]}'))
+
+        @router.message(CommandStart(deep_link=True, magic=F.args.startswith("fpview_")),
+                        F.chat.type == ChatType.PRIVATE)
+        async def accept_guest_invitation(message: Message, command: CommandObject) -> None:
+            if dashboard is None:
+                await message.answer("Кабинет временно недоступен. Попробуйте позже.")
+                return
+            token = (command.args or "").removeprefix("fpview_")
+            access = await sharing.redeem(db, message.from_user.id, token)
+            if not access:
+                await message.answer("Ссылка уже использована, истекла или отозвана. "
+                                     "Свои приглашения можно открыть командой /shared.")
+                return
+            await message.answer("Доступ к аккаунту принят. Откройте кабинет. "
+                                 "Позже его можно найти по команде /shared.",
+                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[guest_button(access)]]))
+
+        @router.message(Command("shared"), F.chat.type == ChatType.PRIVATE)
+        async def shared_cabinets(message: Message) -> None:
+            if dashboard is None:
+                await message.answer("Кабинет временно недоступен.")
+                return
+            rows = await sharing.incoming(db, message.from_user.id)
+            if not rows:
+                await message.answer("У вас нет действующих приглашений в кабинеты FunPay.")
+                return
+            await message.answer("Доступные кабинеты FunPay:",
+                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[guest_button(row)] for row in rows]))
 
         @router.message(Command("cabinet"), F.chat.type == ChatType.PRIVATE)
         async def cabinet(message: Message) -> None:

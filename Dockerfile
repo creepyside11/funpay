@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py funpay_lot_forms.py lot_translation.py ai_plugin_builder.py miniapp_controls.py miniapp_server.py run_bot.py plugin_system.py playerok_plugin_system.py telethon_plugin.py cardinal.py \
+COPY bot.py funpay_lot_forms.py lot_translation.py ai_plugin_builder.py miniapp_controls.py miniapp_sharing.py miniapp_server.py run_bot.py plugin_system.py playerok_plugin_system.py telethon_plugin.py cardinal.py \
     PLUGIN_DEVELOPMENT.md PLAYEROK_PLUGIN_DEVELOPMENT.md ./
 COPY FunPayAPI ./FunPayAPI
 COPY playerokapi ./playerokapi

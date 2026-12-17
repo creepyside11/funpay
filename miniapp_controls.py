@@ -31,6 +31,15 @@ PREFIXES = (
 )
 
 
+def guest_callback(perms, key):
+    # No owner tools or global bot settings in a delegated flow.
+    if "publish_lots" in perms and (key == "fp_lot_create" or key.startswith("fp_new_")):
+        return True
+    if "orders" in perms and key.startswith("order_view:"):
+        return True
+    return "refunds" in perms and key.startswith(("refund_ask:", "refund_cancel:", "refund_do:"))
+
+
 class ControlError(Exception):
     pass
 
@@ -50,6 +59,7 @@ class Flow:
     token: str = ""
     prompt: bool = False
     expires: float = 0
+    delegation: tuple[str, frozenset[str]] | None = None
 
 
 def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
@@ -75,6 +85,8 @@ class PanelBot(Bot):
         super().__init__("1:offline")
         self.uid = uid
         self.flow = flow
+        self.delegated_uid = uid if flow.delegation else None
+        self.delegated_runtime = flow.runtime if flow.delegation else None
         self.blocks = []
         self.alerts = []
 
@@ -96,7 +108,7 @@ class PanelBot(Bot):
             row = []
             for button in line:
                 key = button.callback_data
-                if not key:
+                if not key or (self.flow.delegation and not guest_callback(self.flow.delegation[1], key)):
                     continue
                 if self.flow.plugin is None and not (
                     key in TOOLS or key == "raise_now" or key.startswith(PREFIXES)
@@ -169,18 +181,20 @@ class Controls:
         self.flows.pop(uid, None)
         return {"plugins": self.catalog(uid)}
 
-    async def menu(self, uid, runtime, body):
+    async def menu(self, uid, runtime, body, delegation=None):
         now = time.monotonic()
         for owner in list(self.flows):
             if self.flows[owner].expires < now:
                 del self.flows[owner]
         tool = body.get("tool")
-        active = self.manager.plugins.runtimes.get(uid)
+        active = None if delegation else self.manager.plugins.runtimes.get(uid)
         text = None
         if tool is not None:
             if not isinstance(tool, str):
                 raise ControlError("Неверный раздел.")
-            flow = Flow(runtime, FSMContext(MemoryStorage(), StorageKey(1, uid, uid)))
+            flow = Flow(runtime, FSMContext(MemoryStorage(), StorageKey(1, uid, uid)), delegation=delegation)
+            if delegation and tool not in ("order", "fp_lot_create"):
+                raise ControlError("Это действие доступно только владельцу.")
             if tool == "plugin":
                 uuid = body.get("uuid")
                 plugin = active.plugins.get(uuid) if active and isinstance(uuid, str) else None
@@ -200,7 +214,8 @@ class Controls:
                 raise ControlError("Неизвестный раздел.")
         else:
             flow = self.flows.get(uid)
-            if not flow or flow.runtime is not runtime or flow.token != body.get("step"):
+            if (not flow or flow.runtime is not runtime or flow.token != body.get("step")
+                    or flow.delegation != delegation):
                 raise ControlError("Меню устарело. Откройте его заново.")
             selected = flow.selected_plugin
             if selected and (not active or active.plugins.get(selected.uuid) is not selected
@@ -213,6 +228,8 @@ class Controls:
                 text = body["text"].strip()
             else:
                 raise ControlError("Выберите действие из меню или заполните поле.")
+        if delegation and text is None and not guest_callback(delegation[1], key):
+            raise ControlError("Нет права на это действие.")
         self.flows.pop(uid, None)
         flow.buttons.clear()
         panel = PanelBot(uid, flow)

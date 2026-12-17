@@ -356,3 +356,122 @@ def test_lot_editor_without_optional_fee_table_can_edit_name_and_description():
     assert fields["fields[summary][ru]"] == "Новое название"
     assert fields["fields[desc][ru]"] == "Новое описание"
     assert fields["auto_delivery"] == ""
+
+
+def test_public_avatar_fallback_runs_only_for_a_known_chat_peer_and_is_cached(monkeypatch):
+    import miniapp_server
+    monkeypatch.setattr(miniapp_server, "public_profile_avatar",
+                        Mock(return_value="https://sfunpay.com/s/avatar/xy/person.jpg"))
+
+    async def run():
+        dash, rt = dashboard()
+        account = rt.account
+        account.get_chats()[91].html = '<div class="avatar-photo" style="background:url(/img/layout/avatar.png)"></div>'
+        original = "https://funpay.com/img/layout/avatar.png"
+        assert (await dash.perform(13, rt, "chats", {}))["chats"][0]["avatar"] == original
+        with pytest.raises(ControlError):
+            await dash.perform(13, rt, "history", {"chat": "92", "peer": "123"})
+        assert (await dash.perform(13, rt, "history", {"chat": "91", "peer": "123"}))["avatar"] == original
+        miniapp_server.public_profile_avatar.assert_not_called()
+        account.get_chat_history.return_value[0].interlocutor_id = 1
+        data = await dash.perform(13, rt, "history", {"chat": "91", "peer": "123"})
+        assert data["avatar"] == "https://sfunpay.com/s/avatar/xy/person.jpg"
+        assert (await dash.perform(13, rt, "chats", {}))["chats"][0]["avatar"] == data["avatar"]
+        await dash.perform(13, rt, "history", {"chat": "91"})
+        miniapp_server.public_profile_avatar.assert_called_once_with(1)
+    asyncio.run(run())
+
+
+def test_shared_api_permissions_session_and_account_isolation(monkeypatch):
+    from miniapp_server import sharing
+    from FunPayAPI.common.enums import Currency
+
+    async def run():
+        dash, owner = dashboard()
+        guest_id = 70
+        ident = "a" * 24
+        access = dict(id=ident, account_id=9, owner_id=13, label="Shared shop",
+                      permissions=["orders", "chats", "lots"])
+        is_active = True
+
+        async def grant(db, uid, key):
+            return access.copy() if is_active and (uid, key) == (guest_id, ident) else None
+
+        monkeypatch.setattr(sharing, "grant", grant)
+
+        async def post(action, *, uid=guest_id, share=ident, query="", **body):
+            req = make_mocked_request("POST", "/miniapp/api/shared/" + action + query,
+                                      headers={"Authorization": "tma " + signed(dash.secret, uid)},
+                                      match_info={"action": action})
+            req.json = AsyncMock(return_value=dict(body, guest=share, account="88"))
+            return await dash.shared_api(req)
+
+        assert (await post("snapshot", uid=71)).status == 403
+        assert (await post("snapshot", share="b" * 24)).status == 403
+        snap = json.loads((await post("snapshot", query="?fast=1")).text)
+        assert snap["account"]["key"] == ident and snap["account"]["balance"] is None
+        assert snap["account"]["active_sales"] == 1 and snap["settings"] == {}
+        assert "accounts" not in snap
+        assert (await post("chats")).status == 200
+        assert (await post("history", chat="91")).status == 200
+        for action in ("send", "image", "lot", "raise", "settings", "access", "switch", "plugins"):
+            assert (await post(action, chat="91", lot="3", confirm=True)).status == 403
+        owner.account.send_message.assert_not_called()
+        assert (await post("menu", tool="autoreply")).status == 400
+        assert (await post("menu", tool="fp_lot_create")).status == 400
+
+        order = NS(id="TEST1", buyer_id=5, seller_id=8, buyer_username="Buyer",
+                   seller_username="Seller", status=__import__("FunPayAPI").types.OrderStatuses.PAID,
+                   title="Demo", amount=1, sum=20, currency=Currency.RUB, chat_id=91,
+                   server=None, side=None, player=None)
+        owner.account.get_order.return_value = order
+        result = json.loads((await post("menu", tool="order", id="TEST1")).text)
+        assert "Сумма: 20" in str(result) and "Вернуть деньги" not in str(result)
+        assert "Ответить" not in str(result)
+
+        access["permissions"] += ["balance", "refunds", "reply"]
+        snap = json.loads((await post("snapshot", query="?fast=1")).text)
+        assert snap["account"]["balance"] == 40
+        result = json.loads((await post("menu", tool="order", id="TEST1")).text)
+        button = next(b["id"] for block in result["blocks"] for row in block["rows"]
+                      for b in row if "Вернуть деньги" in b["label"])
+        confirm = json.loads((await post("menu", step=result["step"], button=button)).text)
+        button = next(b["id"] for block in confirm["blocks"] for row in block["rows"]
+                      for b in row if "Да, вернуть деньги" in b["label"])
+        assert (await post("menu", step=confirm["step"], button=button)).status == 200
+        owner.account.refund.assert_called_once_with("TEST1")
+        assert (await post("send", chat="91", text="test")).status == 200
+        owner.account.send_message.assert_called_once_with(91, "test", "Alice")
+
+        is_active = False
+        assert (await post("snapshot")).status == 403
+        assert (await post("menu", step=confirm["step"], button=button)).status == 403
+        owner.account.refund.assert_called_once()
+    asyncio.run(run())
+
+
+def test_owner_issues_scoped_invite_without_storing_plaintext(monkeypatch):
+    from datetime import datetime, timezone
+    from miniapp_server import sharing
+
+    async def run():
+        dash, rt = dashboard()
+        dash.manager.bot.me = AsyncMock(return_value=NS(username="Example_test_bot"))
+        dash.db.fetchrow.return_value = {"invite_until": datetime.now(timezone.utc)}
+        dash.db.fetch.return_value = []
+        response = await dash.perform(13, rt, "access", {"operation": "create", "permissions": ["reply"], "target": "70"})
+        link = response["link"]
+        assert link.startswith("https://t.me/Example_test_bot?start=fpview_")
+        token = link.split("fpview_")[1]
+        assert sharing.INVITE.fullmatch(token)
+        assert len("fpview_" + token) <= 64
+        sql, account_id, owner_id, ident, encoded, perms, target_id = dash.db.fetchrow.call_args.args
+        assert account_id == 9 and owner_id == 13 and "a.telegram_id=$2" in sql
+        assert encoded == sharing.hash_token(token) and token not in str(dash.db.mock_calls)
+        assert perms == ["chats", "reply"] and target_id == 70
+        with pytest.raises(ControlError):
+            await dash.perform(13, rt, "access", {"operation": "create", "permissions": ["plugins"]})
+        await sharing.redeem(dash.db, 70, token)
+        sql, guest, hashed = dash.db.fetchrow.call_args.args
+        assert guest == 70 and hashed == encoded and "token_hash=NULL" in sql and "g.guest_id IS NULL" in sql
+    asyncio.run(run())

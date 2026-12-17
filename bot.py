@@ -848,6 +848,8 @@ class Database:
                 (is_official DESC, install_count DESC, updated_at DESC);
             """
         )
+        from miniapp_sharing import DB_SCHEMA as sharing_schema
+        await self.execute(sharing_schema)
         await self.migrate_legacy_marketplace_accounts()
         await self.seed_official_plugins()
         await self.seed_official_playerok_plugins()
@@ -4919,6 +4921,10 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
         )
 
     async def require_runtime(target: Message, user_id: int) -> AccountRuntime | None:
+        # Set only on the synthetic Mini App transport after server-side grant validation.
+        panel = target.bot
+        if getattr(panel, "delegated_uid", None) == user_id:
+            return panel.delegated_runtime
         runtime = manager.get(user_id)
         if runtime:
             return runtime

@@ -11,7 +11,7 @@ import logging
 import math
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,8 +20,10 @@ from weakref import WeakValueDictionary
 
 from aiohttp import web
 from bs4 import BeautifulSoup
-from FunPayAPI.common.chat_media import extract_avatar, safe_chat_image, text_chat_image
+import requests
+from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
+import miniapp_sharing as sharing
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -154,6 +156,29 @@ def message_time(raw):
         return match[0].zfill(5) if match else None
 
 
+def public_profile_avatar(peer):
+    """Fetch only the public peer profile, without account cookies or redirects."""
+    if type(peer) is not int or not 0 < peer < 2**63:
+        return None
+    try:
+        with requests.get(f"https://funpay.com/users/{peer}/", timeout=(2, 3),
+                          allow_redirects=False, stream=True) as response:
+            if response.status_code != 200:
+                return None
+            # The profile header is near the start; never download the whole listing.
+            head = next(response.iter_content(chunk_size=64 * 1024), b"")
+            return extract_avatar(BeautifulSoup(head, "lxml"))
+    except requests.RequestException:
+        return None
+
+
+def known_chat_peer(account, messages):
+    candidates = {peer for message in messages
+                  if type(peer := getattr(message, "interlocutor_id", None)) is int
+                  and 0 < peer < 2**63 and peer != account.id}
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def html_avatar(html):
     return extract_avatar(BeautifulSoup(html, "lxml")) if html else None
 
@@ -269,10 +294,56 @@ class Dashboard:
         self.db = db
         self.manager = manager
         self.controls = Controls(manager)
+        self.avatar_cache = OrderedDict()
+        self.avatar_requests = deque()
+        self.avatar_inflight = 0
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.market_cache: OrderedDict[
             tuple[int, str], tuple[AccountRuntime, float, asyncio.Task[dict[str, Any]]]
         ] = OrderedDict()
+
+    def _chat_avatar_key(self, runtime, chat):
+        return runtime.telegram_id, runtime.account_key, runtime.account.id, chat.id
+
+    def _cached_chat_avatar(self, runtime, chat):
+        key = self._chat_avatar_key(runtime, chat)
+        entry = self.avatar_cache.get(key)
+        if entry and entry[0] > time.monotonic():
+            self.avatar_cache.move_to_end(key)
+            return entry
+        self.avatar_cache.pop(key, None)
+        return None
+
+    def chat_avatar(self, runtime, chat):
+        avatar = html_avatar(getattr(chat, "html", ""))
+        cached = self._cached_chat_avatar(runtime, chat)
+        return (cached[1] or avatar) if cached and is_default_avatar(avatar) else avatar
+
+    async def resolve_chat_avatar(self, runtime, chat, messages):
+        cached = self._cached_chat_avatar(runtime, chat)
+        current = self.chat_avatar(runtime, chat)
+        if not is_default_avatar(current) or cached:
+            return current
+        peer = known_chat_peer(runtime.account, messages)
+        if peer is None:
+            return current
+        now = time.monotonic()
+        while self.avatar_requests and now - self.avatar_requests[0] >= 60:
+            self.avatar_requests.popleft()
+        if len(self.avatar_requests) >= 8 or self.avatar_inflight >= 2:
+            return current
+        self.avatar_requests.append(now)
+        self.avatar_inflight += 1
+        try:
+            profile = await asyncio.to_thread(public_profile_avatar, peer)
+        finally:
+            self.avatar_inflight -= 1
+        key = self._chat_avatar_key(runtime, chat)
+        self.avatar_cache[key] = (time.monotonic() + (900 if profile else 120), profile)
+        self.avatar_cache.move_to_end(key)
+        if len(self.avatar_cache) > 512:
+            self.avatar_cache.popitem(last=False)
+        return profile or current
 
     async def market_data(self, runtime: AccountRuntime, part: str) -> dict[str, Any]:
         key = (id(runtime), part)
@@ -337,7 +408,131 @@ class Dashboard:
             logger.warning("Mini App %s failed (%s)", action, type(exc).__name__)
             return self.response({"error": "Операция не подтверждена. Обновите данные перед повтором."}, 502)
 
-    async def perform(self, uid, runtime, action, body):
+    @staticmethod
+    def revoked() -> web.Response:
+        return Dashboard.response({"error": "Доступ к кабинету отозван или не был выдан вам.",
+                                   "access_revoked": True}, 403)
+
+    async def shared_api(self, request: web.Request) -> web.Response:
+        user = self.identity(request)
+        uid = user["id"]
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            return self.response({"error": "Неверные данные."}, 400)
+        ident = body.get("guest")
+        action = request.match_info["action"]
+        try:
+            access = await sharing.grant(self.db, uid, ident)
+            if not access:
+                return self.revoked()
+            owner, key = int(access["owner_id"]), int(access["account_id"])
+            # Serialize delegated changes with owner operations and revocation.
+            lock = self.locks.setdefault(owner, asyncio.Lock())
+            if lock.locked() and action in {"chats", "history"}:
+                return self.response({"error": "Дождитесь окончания операции."}, 429)
+            async with lock:
+                current = await sharing.grant(self.db, uid, ident)
+                if not current or dict(current) != dict(access):
+                    return self.revoked()
+                permissions = frozenset(access["permissions"])
+                runtime = self.manager.funpay_account_runtimes.get(key)
+                if runtime and runtime.telegram_id != owner:
+                    return self.revoked()
+                if action == "snapshot":
+                    part = request.query.get("part")
+                    part = part if part in ("orders", "lots") else None
+                    if part is not None and part not in permissions:
+                        return self.response({"error": "Нет права на просмотр."}, 403)
+                    result = {"user": {"name": str(user.get("first_name") or "")[:120]},
+                              "state": "connected" if runtime else "disconnected",
+                              "permissions": sorted(permissions), "settings": {},
+                              "orders": [] if "orders" not in permissions else None,
+                              "lots": [] if "lots" not in permissions else None,
+                              "account": {"id": None, "name": access["label"], "key": ident,
+                                          "balance": None, "currency": None, "active_sales": None}}
+                    if runtime:
+                        account = runtime.account
+                        result["account"]["id"] = str(account.id)
+                        if "balance" in permissions:
+                            result["account"].update(balance=account.total_balance,
+                                                     currency=getattr(account.currency, "name", None))
+                        if "orders" in permissions:
+                            result["account"]["active_sales"] = account.active_sales
+                        if "fast" not in request.query:
+                            for field in ("orders", "lots"):
+                                if field in permissions and part in (None, field):
+                                    result.update(await self.market_data(runtime, field))
+                else:
+                    required = {"orders": "orders", "lot": "edit_lots", "chats": "chats",
+                                "history": "chats", "send": "reply", "image": "reply", "raise": "raise_lots"}
+                    if action != "menu" and required.get(action) not in permissions:
+                        return self.response({"error": "Нет права на это действие."}, 403)
+                    if not runtime:
+                        return self.response({"error": "Аккаунт пока не подключён к FunPay."}, 503)
+                    if action == "menu":
+                        if not permissions.intersection({"orders", "publish_lots"}):
+                            return self.response({"error": "Нет права на это действие."}, 403)
+                        # No caller-provided identity, account ID, or raw menu callbacks.
+                        result = await self.controls.menu(uid, runtime, body, (ident, permissions))
+                        self.market_cache.pop((id(runtime), "lots"), None)
+                    elif action == "raise":
+                        if body.get("confirm") is not True:
+                            raise ControlError("Подтвердите поднятие лотов.")
+                        from miniapp_controls import plain
+                        result = {"message": plain(await self.manager.raise_lots_now(
+                            owner, notify=False, runtime_override=runtime))}
+                    else:
+                        result = await self.perform(uid, runtime, action, body,
+                                                    show_deals="orders" in permissions)
+                if not await sharing.grant(self.db, uid, ident):
+                    return self.revoked()
+                if self.manager.funpay_account_runtimes.get(key) is not runtime:
+                    return self.response({"error": "Аккаунт переподключается. Обновите кабинет."}, 503)
+                return self.response(result)
+        except ControlError as exc:
+            return self.response({"error": str(exc)}, 400)
+        except Exception as exc:
+            logger.warning("Mini App shared %s failed (%s)", action, type(exc).__name__)
+            return self.response({"error": "Операция не подтверждена. Обновите данные перед повтором."}, 502)
+
+    async def manage_access(self, uid, runtime, body):
+        key = runtime.account_key
+        operation = body.get("operation")
+        link = None
+        if operation == "create":
+            try:
+                permissions = sharing.normalized_permissions(body.get("permissions"))
+            except ValueError as exc:
+                raise ControlError(str(exc)) from exc
+            username = (await self.manager.bot.me()).username
+            if not username or not re.fullmatch(r"[a-zA-Z0-9_]{5,32}", username):
+                raise ControlError("Не удалось определить адрес Telegram-бота.")
+            target_id = positive_id(body["target"]) if body.get("target") else None
+            if target_id == uid:
+                raise ControlError("Нельзя пригласить самого себя.")
+            issued = await sharing.issue(self.db, uid, key, permissions, target_id)
+            if not issued:
+                raise ControlError("Лимит доступов или аккаунт недоступен. Отзовите ненужные приглашения.")
+            token, _ = issued
+            link = f"https://t.me/{username}?start=fpview_{token}"
+        elif operation == "revoke":
+            if not await sharing.revoke(self.db, uid, key, body.get("id")):
+                raise ControlError("Доступ уже отозван или недоступен.")
+        elif operation != "list":
+            raise ControlError("Неизвестное действие.")
+        rows = await sharing.list_owned(self.db, uid, key)
+        return {"permissions": sharing.PERMISSIONS, "requires": sharing.REQUIRES, "link": link,
+                "access": [{"id": row["id"], "guest": str(row["guest_id"]) if row["guest_id"] else None,
+                            "target": str(row["target_id"]) if row.get("target_id") else None,
+                            "expires": row["invite_until"].isoformat(), "permissions": row["permissions"]}
+                           for row in rows]}
+
+    async def perform(self, uid, runtime, action, body, *, show_deals=True):
+        if action == "access":
+            return await self.manage_access(uid, runtime, body)
         if action == "switch":
             target = positive_id(body.get("target"))
             if not await self.db.get_marketplace_account(uid, "funpay", target):
@@ -383,7 +578,7 @@ class Dashboard:
             return {"chats": [
                 {"id": str(chat.id), "name": chat.name or str(chat.id),
                  "text": chat.last_message_text or "Изображение", "unread": chat.unread,
-                 "avatar": html_avatar(getattr(chat, "html", ""))}
+                 "avatar": self.chat_avatar(runtime, chat)}
                 for chat in sorted(chats.copy().values(), key=lambda c: c.node_msg_id, reverse=True)
             ]}
         if action in ("history", "send", "image"):
@@ -396,8 +591,9 @@ class Dashboard:
                 messages = await asyncio.to_thread(account.get_chat_history, chat_id, before, chat.name)
                 messages = sorted((m for m in messages if before is None or m.id < before), key=lambda m: m.id)
                 after = positive_id(body["after"]) if body.get("after") else None
-                deals = await asyncio.to_thread(chat_deals, account, chat_id, messages, after)
-                return {"messages": [
+                deals = await asyncio.to_thread(chat_deals, account, chat_id, messages, after) if show_deals else {}
+                avatar = await self.resolve_chat_avatar(runtime, chat, messages)
+                return {"avatar": avatar, "messages": [
                     {**message_data(m, account.id), **({"deal": deals[m.id]} if m.id in deals else {})}
                     for m in messages
                 ]}
@@ -487,7 +683,7 @@ async def start_dashboard(
             "Content-Security-Policy": (
                 "default-src 'self'; script-src 'self' https://telegram.org; "
                 "img-src 'self' data: https://funpay.com https://*.funpay.com https://funpaycdn.com "
-                "https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru; "
+                "https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru https://sfunpay.com/s/avatar/; "
                 "base-uri 'none'; object-src 'none'; "
                 "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
             ),
@@ -547,7 +743,8 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot}", dashboard.api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access}", dashboard.api)
+    app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise}", dashboard.shared_api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()
