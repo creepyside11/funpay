@@ -129,9 +129,11 @@ def test_installed_plugin_settings_use_real_handlers_and_isolated_drafts(tmp_pat
                               if "API-токен" in b["label"])
             prompt = await menu(13, rt, {"step": start["step"], "button": button})
             assert prompt["prompt"]
+            assert prompt["input_kind"] == ("secret" if uuid == AUTO_SMM_PLUGIN_UUID else "text")
             result = await menu(13, rt, {"step": prompt["step"], "text": "test-secret-value"})
             assert module._pending_input == ("base", None)
             if uuid == STATUS_PLUGIN_UUID:
+                assert result["input_kind"] is None
                 dash.db.set_plugin_setting.assert_awaited_once_with(13, uuid, "status_text", "test-secret-value")
             else:
                 assert "test-secret-value" not in str(result)

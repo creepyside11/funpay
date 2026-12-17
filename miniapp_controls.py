@@ -44,11 +44,29 @@ class Flow:
     runtime: Any
     context: FSMContext
     plugin: Any = None
+    selected_plugin: Any = None
     draft: dict = field(default_factory=dict)
     buttons: list[str] = field(default_factory=list)
     token: str = ""
     prompt: bool = False
     expires: float = 0
+
+
+def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
+    if not flow.prompt:
+        return None
+    if flow.draft.get("_stock_mode"):
+        return "private-multiline"
+    pending = flow.draft.get("_pending_input")
+    if isinstance(pending, (tuple, list)):
+        pending = pending[0] if pending else None
+    key = str(pending or "").lower()
+    if key in {"token", "key", "password", "secret"} or key.endswith(("_token", "_token_enc", "_api_key", "_password")):
+        return "secret"
+    text = "\n".join(block.get("text", "") for block in blocks)
+    if re.search(r"(?:введите|отправьте|пришлите)[^\n]{0,90}(?:токен|api[\s‑–-]?(?:ключ|key)|пароль|secret)", text, re.I):
+        return "secret"
+    return "text"
 
 
 class PanelBot(Bot):
@@ -168,6 +186,7 @@ class Controls:
                 plugin = active.plugins.get(uuid) if active and isinstance(uuid, str) else None
                 if not plugin or not plugin.enabled or not plugin.settings_page:
                     raise ControlError("Сначала включите плагин.")
+                flow.selected_plugin = plugin
                 key = bot.plugin_settings_callback_data(plugin)
                 if key.startswith("47:"):
                     flow.plugin = plugin
@@ -183,8 +202,9 @@ class Controls:
             flow = self.flows.get(uid)
             if not flow or flow.runtime is not runtime or flow.token != body.get("step"):
                 raise ControlError("Меню устарело. Откройте его заново.")
-            if flow.plugin and (not active or active.plugins.get(flow.plugin.uuid) is not flow.plugin
-                                or not flow.plugin.enabled):
+            selected = flow.selected_plugin
+            if selected and (not active or active.plugins.get(selected.uuid) is not selected
+                             or not selected.enabled):
                 raise ControlError("Плагин изменился.")
             index = body.get("button")
             if type(index) is int and 0 <= index < len(flow.buttons):
@@ -205,8 +225,7 @@ class Controls:
                 )
                 if not handled:
                     raise ControlError("У плагина нет обработчика этого действия.")
-                flow.prompt = bool(flow.draft.get("_pending_input") or flow.draft.get("_stock_mode")
-                                   or not flow.buttons)
+                flow.prompt = bool(flow.draft.get("_pending_input") or flow.draft.get("_stock_mode"))
             else:
                 await self.router.propagate_event(
                     "message" if text is not None else "callback_query", event,
@@ -220,5 +239,5 @@ class Controls:
         if len(self.flows) >= 128:
             self.flows.pop(next(iter(self.flows)))
         self.flows[uid] = flow
-        return {"blocks": panel.blocks, "alerts": panel.alerts if not panel.blocks else [],
-                "step": flow.token, "prompt": flow.prompt}
+        return {"blocks": panel.blocks, "alerts": panel.alerts,
+                "step": flow.token, "prompt": flow.prompt, "input_kind": prompt_kind(flow, panel.blocks)}

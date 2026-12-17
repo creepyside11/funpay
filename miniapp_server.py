@@ -14,10 +14,11 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakValueDictionary
 
 from aiohttp import web
+from FunPayAPI.common.chat_media import safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
 
 if TYPE_CHECKING:
@@ -151,21 +152,18 @@ def message_time(raw):
 
 
 def message_data(message, account_id):
-    image = message.image_link
     text = message.text or ""
-    if not image and re.fullmatch(r"https://\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?", text.strip(), re.I):
-        image = text.strip()
-    if image:
-        try:
-            image = urljoin("https://funpay.com/", image)
-            url = urlsplit(image)
-            if url.scheme != "https" or not re.fullmatch(r"(?:[\w-]+\.)*(?:funpay\.com|funpaycdn\.com|funpay\.ru)", url.hostname or ""):
-                image = None
-        except ValueError:
-            image = None
+    original = getattr(message, "image_link", None)
+    inline_image = text_chat_image(text)
+    candidates = (*(getattr(message, "image_urls", ()) or ()), original, inline_image)
+    images = list(dict.fromkeys(url for value in candidates if (url := safe_chat_image(value))))
+    image = images[0] if images else None
     return {"id": str(message.id), "author": message.author or "FunPay",
-            "mine": message.author_id == account_id, "text": "" if image == text.strip() else text,
-            "image": image, "time": message_time(getattr(message, "sent_at", None))}
+            "mine": message.author_id == account_id,
+            "text": "" if inline_image == image and image else text,
+            "image": image, "image_alternates": images[1:],
+            "has_image": bool(images or original or getattr(message, "has_image", False)),
+            "time": message_time(getattr(message, "sent_at", None))}
 
 
 def edit_lot(account, lot_id, body):
@@ -353,6 +351,8 @@ class Dashboard:
                     raise ControlError("Выберите PNG или JPEG до 4 МБ.")
                 sent = await asyncio.to_thread(account.send_image, chat_id, io.BytesIO(image), chat.name)
             result = message_data(sent, account.id)
+            if action == "image":
+                result["has_image"] = True
             result["time"] = result["time"] or datetime.now(MOSCOW).strftime("%H:%M")
             return {"sent": result}
         raise ControlError("Неизвестная операция.")
@@ -441,7 +441,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "brand.svg"}:
+        if name not in {"app.css", "app.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 

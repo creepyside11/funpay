@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, Any, Optional, IO
 
 import FunPayAPI.common.enums
 from FunPayAPI.common.utils import parse_currency, RegularExpressions, strip_invisible_suffix
+from .common.chat_media import extract_chat_image
 from .types import PaymentMethod, CalcResult
 
 if TYPE_CHECKING:
@@ -933,28 +934,18 @@ class Account:
             tag = obj["tag"]
             mes = obj["data"]["messages"][-1]
             parser = BeautifulSoup(mes["html"].replace("<br>", "\n"), "lxml")
-            image_name = None
-            image_link = None
-            message_text = None
             chat_id = obj["data"]["node"]["id"]
             is_private_chat = not obj["data"]["node"]["silent"]
-
-            try:
-                if image_tag := parser.find("a", {"class": "chat-img-link"}):
-                    image_name = image_tag.find("img")
-                    image_name = image_name.get('alt') if image_name else None
-                    image_link = image_tag.get("href") or (image_tag.img and image_tag.img.get("src"))
-                else:
-                    message_text = parser.find("div", {"class": "chat-msg-text"}).text. \
-                        replace(self.__bot_character, "", 1)
-            except Exception as e:
-                logger.debug("SEND_MESSAGE RESPONSE")
-                logger.debug(response.content.decode())
-                raise e
+            image_urls, image_name, has_image = extract_chat_image(parser) if is_private_chat else ((), None, False)
+            image_link = image_urls[0] if image_urls else None
+            text_tag = parser.select_one(".chat-msg-text")
+            message_text = (text_tag.get_text() if text_tag else "").replace(self.__bot_character, "", 1) or None
             message_obj = types.Message(int(mes["id"]), message_text, chat_id, chat_name, interlocutor_id,
                                         self.username, self.id,
                                         mes["html"], image_link, image_name, tag=tag)
             message_obj.sent_at = _message_time(mes, parser)
+            message_obj.image_urls = image_urls
+            message_obj.has_image = has_image
         if self.runner and is_private_chat and isinstance(chat_id, int):
             if add_to_ignore_list and message_obj.id:
                 self.runner.mark_as_by_bot(chat_id, message_obj.id)
@@ -2197,42 +2188,29 @@ class Account:
                         elif interlocutor_username == author and not interlocutor_id:
                             interlocutor_id = author_id
 
-            by_bot = False
-            by_vertex = False
-            image_name = None
-            if mb_chat_is_private and (image_tag := parser.find("a", {"class": "chat-img-link"})):
-                image_name = image_tag.find("img")
-                image_name = image_name.get('alt') if image_name else None
-                image_link = image_tag.get("href") or (image_tag.img and image_tag.img.get("src"))
+            image_urls, image_name, has_image = (
+                extract_chat_image(parser) if mb_chat_is_private and author_id != 0 else ((), None, False)
+            )
+            image_link = image_urls[0] if image_urls else None
+            by_bot = isinstance(image_name, str) and "funpay_cardinal" in image_name.lower()
+            by_vertex = image_name == "funpay_vertex_image.png"
+            text_tag = parser.select_one('[role="alert"]' if author_id == 0 else ".chat-msg-text")
+            text = text_tag.get_text() if text_tag else ""
+            message_text = strip_invisible_suffix(text.strip() if author_id == 0 else text)
+            if (message_text.startswith(self.__bot_character)
+                    or message_text.startswith(self.__old_bot_character) and author_id == self.id):
+                message_text = message_text[1:]
+                by_bot = True
+            if has_image and not message_text:
                 message_text = None
-                # "Отправлено_с_помощью_бота_FunPay_Cardinal.png", "funpay_cardinal_image.png"
-                if isinstance(image_name, str) and "funpay_cardinal" in image_name.lower():
-                    by_bot = True
-                elif image_name == "funpay_vertex_image.png":
-                    by_vertex = True
-
-            else:
-                image_link = None
-                if author_id == 0:
-                    message_text = parser.find("div", role="alert").text.strip()
-                else:
-                    message_text = parser.find("div", {"class": "chat-msg-text"}).text
-
-                message_text = strip_invisible_suffix(message_text)
-
-                if message_text.startswith(self.__bot_character) or \
-                        message_text.startswith(self.__old_bot_character) and author_id == self.id:
-                    message_text = message_text[1:]
-                    by_bot = True
-                # todo придумать, как отсеять юзеров со старыми версиями кардинала (подождать обнову фп?)
-                # elif message_text.startswith(self.__old_bot_character):
-                #     by_vertex = True
 
             message_obj = types.Message(i["id"], message_text, chat_id, interlocutor_username, interlocutor_id,
                                         None, author_id, i["html"], image_link, image_name,
                                         determine_msg_type=False,
                                         tag=tag)
             message_obj.sent_at = _message_time(i, parser)
+            message_obj.image_urls = image_urls
+            message_obj.has_image = has_image
             message_obj.by_bot = by_bot
             message_obj.by_vertex = by_vertex
             message_obj.type = types.MessageTypes.NON_SYSTEM if author_id != 0 else message_obj.get_message_type()

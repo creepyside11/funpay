@@ -1,0 +1,59 @@
+"""Find image attachments in FunPay chat HTML without treating avatars as media."""
+import re
+from urllib.parse import urljoin, urlsplit
+
+_MEDIA_DOMAINS = ("funpay.com", "funpaycdn.com", "funpay.ru")
+_MEDIA_MARKERS = (
+    "a.chat-img-link, .chat-msg-image, .chat-img, .chat-image, "
+    ".chat-attachment-image, .chat-msg-attachment img, .chat-msg-body picture"
+)
+_URL_ATTRS = ("data-full-src", "data-original", "data-src", "data-lazy-src", "data-url", "href", "src")
+_IMAGE_URL = r"https://\S+\.(?:png|jpe?g|gif|webp|avif)(?:[?#]\S*)?"
+
+
+def safe_chat_image(raw):
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    if not raw or raw.startswith("#") or any(c.isspace() or ord(c) < 32 or c == "\\" for c in raw):
+        return None
+    try:
+        url = urljoin("https://funpay.com/", raw)
+        loc = urlsplit(url)
+        name = loc.hostname or ""
+        if (loc.scheme != "https" or loc.username is not None or loc.password is not None
+                or loc.port not in (None, 443) or not loc.path.strip("/")
+                or not any(name == d or name.endswith("." + d) for d in _MEDIA_DOMAINS)):
+            return None
+        return url
+    except ValueError:
+        return None
+
+
+def text_chat_image(text):
+    value = text.strip() if isinstance(text, str) else ""
+    return safe_chat_image(value) if re.fullmatch(_IMAGE_URL, value, re.I) else None
+
+
+def extract_chat_image(parser):
+    """Return ordered approved candidates, alt text and an attachment marker."""
+    nodes = parser.select(_MEDIA_MARKERS)
+    for child in parser.select(".chat-msg-body img, .chat-msg-text img"):
+        classes = " ".join(child.get("class", ())).lower()
+        src = str(child.get("src") or "").lower()
+        if not any(x in classes or x in src for x in ("emoji", "emoticon", "avatar")):
+            nodes.append(child)
+    urls, name = [], None
+    for node in nodes:
+        img = node if node.name == "img" else node.find("img")
+        anchor = node if node.name == "a" else (img and img.find_parent("a"))
+        if img and not name:
+            name = img.get("alt") or img.get("title")
+        for item in (anchor, node, img):
+            if item is None:
+                continue
+            for attr in _URL_ATTRS:
+                url = safe_chat_image(item.get(attr))
+                if url and url not in urls:
+                    urls.append(url)
+    return tuple(urls), name, bool(nodes)

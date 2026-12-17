@@ -481,7 +481,9 @@
   function drawPlugins() {
     const installed = plugins.filter(p => p.installed).length;
     byId("plugin-count").textContent = "Установлено " + installed + " · Активно " + plugins.filter(p => p.enabled).length;
-    const items = plugins.filter(p => pluginFilter === "all" || p.installed === (pluginFilter === "installed"));
+    const query = byId("plugin-search").value.trim().toLocaleLowerCase("ru");
+    const items = plugins.filter(p => (pluginFilter === "all" || p.installed === (pluginFilter === "installed"))
+      && (!query || [p.name,p.description].join(" ").toLocaleLowerCase("ru").includes(query)));
     renderRows(byId("plugin-list"), items, p => {
       const card = element("article", "panel plugin");
       const head = element("div", "panel-head");
@@ -494,13 +496,13 @@
       const actions = element("div", "plugin-actions");
       if (!p.installed) actions.append(button("Установить", () => changePlugin(p, "install"), "button button-primary"));
       else {
-        if (p.settings && p.enabled) actions.append(button("Настроить", () => openPanel(p.name, {tool:"plugin", uuid:p.uuid})));
-        else actions.append(element("small", "", p.enabled ? "Без настроек" : "Выключен"));
+        if (p.settings && p.enabled) actions.append(button("Настроить", () => openPanel(p.name, {tool:"plugin", uuid:p.uuid}), "button button-primary"));
+        else actions.append(element("small", "", p.enabled ? "Без настроек" : p.settings ? "Включите плагин для настройки" : "Выключен"));
         actions.append(button("Удалить", () => changePlugin(p, "delete"), "remove"));
       }
       card.append(actions);
       return card;
-    }, dataMessage([], pluginFilter === "installed" ? "Выберите плагин в каталоге." : "Нет доступных плагинов."));
+    }, dataMessage([], query ? "По запросу ничего не найдено." : pluginFilter === "installed" ? "Выберите плагин в каталоге." : "Нет доступных плагинов."));
   }
 
   async function changePlugin(p, action) {
@@ -539,24 +541,44 @@
             content.append(group);
           }
         }
-        for (const alert of result.alerts) content.append(element("p","menu-text",alert));
+        for (const alert of result.alerts) {
+          const message = element("p","menu-text plugin-setting-status",alert);
+          message.setAttribute("role","status");
+          content.append(message);
+        }
         if (result.prompt) {
           const form = element("form","menu-input");
-          const secret = /(?:введите|отправьте|пришлите)[^\n]*токен/i.test(content.textContent);
+          const secret = result.input_kind === "secret";
+          const stock = result.input_kind === "private-multiline";
           const input = element(secret ? "input" : "textarea");
           if (secret) input.type = "password";
+          if (stock) input.classList.add("private-plugin-input");
           input.maxLength = 12000;
-          input.autocomplete = "off";
+          input.autocomplete = secret ? "new-password" : "off";
+          input.autocapitalize = "none";
+          input.spellcheck = false;
           input.required = true;
-          input.placeholder = "Введите значение";
+          input.placeholder = secret ? "Введите секретное значение" : stock ? "Добавьте позиции, по одной на строку" : "Введите значение";
+          input.setAttribute("aria-label", input.placeholder);
           const submit = element("button","button button-primary","Продолжить");
           form.append(input, submit);
           form.onsubmit = e => { e.preventDefault(); if (input.value.trim()) step({step:result.step,text:input.value}); };
           content.append(form);
         }
         if (!content.childElementCount) content.append(element("p","menu-text","Ответ не получен. Проверьте состояние в боте."));
+        if (start.tool === "plugin") {
+          const nav = element("div","plugin-settings-nav");
+          nav.append(element("strong","","Настройки плагина"), button("В начало", () => {
+            if (!panel.hasAttribute("aria-busy")) openPanel(title, start);
+          }));
+          content.prepend(nav);
+        }
         panel.scrollTop = 0;
-      } catch (e) { errorAt("panel-error",e.message); }
+      } catch (e) {
+        if (!panel.open || version !== panelVersion) return;
+        content.replaceChildren(button("Открыть меню заново", () => openPanel(title, start)));
+        errorAt("panel-error",e.message);
+      }
       finally { wait.remove(); if (version === panelVersion) panel.removeAttribute("aria-busy"); }
     };
     content.replaceChildren();
@@ -616,10 +638,20 @@
         photo.alt = "Фото в чате";
         photo.loading = "lazy";
         photo.referrerPolicy = "no-referrer";
-        photo.onerror = () => link.replaceChildren(element("span","text-link","Фото недоступно · Открыть оригинал"));
+        const candidates = Array.isArray(m.image_alternates) ? m.image_alternates : [];
+        const alternatives = candidates.filter(url => typeof url === "string" && /^https:\/\//i.test(url) && url !== m.image);
+        photo.onerror = () => {
+          const next = alternatives.shift();
+          if (next) { photo.src = next; link.href = next; }
+          else { link.href = m.image; link.replaceChildren(element("span","text-link","Фото недоступно · Открыть оригинал")); }
+        };
         photo.src = m.image;
         link.append(photo);
         bubble.append(link);
+      } else if (m.has_image) {
+        bubble.append(element("p","attachment-missing","Фото недоступно"));
+      } else if (!m.text) {
+        bubble.append(element("p","attachment-missing","Сообщение без текста"));
       }
       return bubble;
     }, "Сообщений пока нет.");
@@ -752,6 +784,7 @@
     byId("chat-search").oninput = drawChats;
     bindFilter("chat-filters", v => { chatFilter = v; drawChats(); });
     bindFilter("plugin-filters", v => { pluginFilter = v; drawPlugins(); });
+    byId("plugin-search").oninput = drawPlugins;
     byId("accounts").onchange = async e => {
       const select = e.target;
       select.disabled = true;
