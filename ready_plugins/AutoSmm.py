@@ -18,7 +18,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
 NAME = "AutoSmm"
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -1573,7 +1573,9 @@ def _ai_response(response):
             raise _AIResponseError("неполный поток API" if streaming else "ответ API не в формате JSON") from None
         if not isinstance(envelope, dict) or envelope.get("error"):
             raise _AIResponseError("API вернул ошибку вместо результата")
-        if not streaming and any(k in envelope for k in ("params", "ru", "skip")) and "choices" not in envelope:
+        if not streaming and "choices" not in envelope and any(
+                k.split("_")[0] in {"params", "ru", "en", "skip", "output", "fragments", "result",
+                                    "title", "desc", "summary", "description"} for k in envelope):
             return envelope
         choices = envelope.get("choices")
         if streaming and choices == []:
@@ -1862,6 +1864,40 @@ def _stock(item, form, rejected=None):
     return high
 
 
+def _lot_fragments(answer, lang, slots, *, single=False):
+    """Normalize common model layouts without copying the example into missing slots."""
+    for wrapper in ("result", "data", "lot", "output", "translations", "output_template", "fragments", "slots"):
+        if "ru" in answer or "en" in answer:
+            break
+        if isinstance(answer.get(wrapper), dict):
+            answer = answer[wrapper]
+            break
+    answer = {k.lower(): v for k, v in answer.items()}
+    block = answer.get(lang, answer.get("russian" if lang == "ru" else "english"))
+    if not isinstance(block, dict):
+        block = {}
+    result = {}
+    for field, keys in slots.items():
+        names = ("title", "summary") if field == "title" else ("desc", "description")
+        raw = None
+        for name in names:
+            raw = block.get(name, answer.get(f"{name}_{lang}", answer.get(f"{lang}_{name}")))
+            if raw is None and isinstance(answer.get(name), dict):
+                raw = answer[name].get(lang)
+            if raw is None and (single or lang == "ru"):
+                raw = answer.get(name)
+            if raw is not None:
+                break
+        if isinstance(raw, list) and len(raw) == len(keys):
+            raw = dict(zip(keys, raw))
+        if isinstance(raw, str) and len(keys) == 1:
+            raw = {next(iter(keys)): raw}
+        if not isinstance(raw, dict):
+            raw = {}
+        result[field] = {k: raw.get(k, answer.get(f"{field}_{k}") if single else None) for k in keys}
+    return result
+
+
 async def _prepare(cfg, item, account_lock, correction=None, previous=None):
     from funpay_lot_forms import parse_lot_form, build_lot_payload
     nodes = _nodes(item["network"])
@@ -1913,8 +1949,9 @@ async def _prepare(cfg, item, account_lock, correction=None, previous=None):
         slots["desc"][key] = re.sub(r"\d[\d ]*", str(item[field])+" ", slots["desc"][key], count=1)
     limits = {name: int(meta["constraints"].get("maxlength", 100 if "summary" in name else 3000))
               for name, meta in form["controls"].items() if name.startswith(("fields[summary]", "fields[desc]"))}
-    task = """Адаптируй шаблон FunPay под услугу. Верни JSON с ключами ru, en, params.
-ru и en — копии структуры slots с теми же строковыми ключами, замени только значения.
+    task = """Адаптируй шаблон FunPay под услугу. Верни только заполненный объект output_template.
+В нём ru — русский текст, en — английский. Замени пустые строки по образцу slots.
+Обязательны оба языка. Сохрани ключи title, desc и все номера фрагментов.
 Каждый фрагмент должен выполнять ту же роль в строке. Сохрани стиль, язык ru/en, порядок,
 длину, регистр и тон образца. Не добавляй переносы, эмодзи и разделители, они уже в шаблоне.
 Образец задаёт только стиль. Продаваемый результат бери из service. Рефералы не являются подписчиками. В заголовке повтори схему образца. В блоке платформы укажи service.network, затем вид услуги
@@ -1924,28 +1961,27 @@ ru и en — копии структуры slots с теми же строков
 Не упоминай команды продавца. Передай в условиях требования к ссылке и доступности объекта.
 В описании укажи минимальный заказ из service.min и продажу за 1 шт. Сохрани все реальные гарантии,
 сроки и ограничения услуги. Не переноси факты, ссылки, контакты, цену и обещания из образца.
-Если раздел не подходит, верни {"skip":true}.""" + _FIELD_TASK
-    data = {"service": item, "section": nodes[node], "fields": schema,
+Если раздел не подходит, верни {"skip":true}."""
+    skeleton = {field: dict.fromkeys(keys, "") for field, keys in slots.items()}
+    data = {"service": item, "section": nodes[node], "output_template": {"ru": skeleton, "en": skeleton},
             "example": {"title": title_sample, "desc": desc_sample}, "slots": slots, "limits": limits}
     if correction and not amount_rejected:
         data["correction"] = _failure(correction)
         task += " Исправь отмеченные FunPay поля. Для слишком длинного заголовка используй краткие формулировки в каждом блоке."
-    answer = None
-    for attempt in range(2):
-        try:
-            if _stop_bulk.is_set():
-                return
-            answer = await _prepare_request("ИИ, текст лота", _ask, cfg, task, data)
-            if answer.get("skip"):
-                return
-            params = answer.get("params", {})
-            chosen = {}
-            chosen.update(price=item["price"], amount=str(item["max"]))
-            for lang in ("ru", "en"):
-                title = _render(layouts["title"], answer[lang]["title"])
-                values = answer[lang]["desc"]
-                if not isinstance(values, dict):
-                    raise ValueError("desc должен быть объектом с ключами из slots")
+    if _stop_bulk.is_set():
+        return
+    answer = await _prepare_request("ИИ, текст лота", _ask, cfg, task, data)
+    if answer.get("skip"):
+        return
+    chosen = dict(price=item["price"], amount=str(item["max"]))
+    for lang in ("ru", "en"):
+        fragments = _lot_fragments(answer, lang, slots)
+        for attempt in range(2):
+            try:
+                if not any(fragments["title"].values()) and not any(fragments["desc"].values()):
+                    raise ValueError("модель не вернула название и описание")
+                title = _render(layouts["title"], fragments["title"])
+                values = fragments["desc"]
                 for key, field in limit_rows.items():
                     label = {"min": ("Мин. заказ", "Minimum order"), "max": ("Макс. заказ", "Maximum order")}[field]
                     number = f"{item[field]:,}".replace(",", " ")
@@ -1953,7 +1989,7 @@ ru и en — копии структуры slots с теми же строков
                 desc = _render(layouts["desc"], values)
                 if "#!статус" in desc.casefold() or _TAG.search(title + " " + desc):
                     raise ValueError("Служебная метка или команда")
-                if _BLOCK.search(title+" "+desc) or (lang == "en" and re.search("[а-яё]", title+desc, re.I)):
+                if _BLOCK.search(title+" "+desc) or bool(re.search("[а-яё]", title+desc, re.I)) != (lang == "ru"):
                     raise ValueError("Язык или текст услуги")
                 minimum = item["min"]
                 if "min" not in limit_rows.values() and not re.search(rf"(?:мин(?:им\w*|\.)?|от\b|min\w*|from\b)[^\d\n]{{0,35}}{minimum}(?!\d)", desc, re.I):
@@ -1963,20 +1999,31 @@ ru и en — копии структуры slots с теми же строков
                     if len(value) > limits[key]:
                         raise ValueError(f"Сократи {key} до {limits[key]} символов с оформлением")
                     chosen[key] = value
-            break
-        except (ValueError, KeyError, TypeError) as exc:
-            if attempt or correction or isinstance(exc, _AIResponseError) or isinstance(exc.__cause__, requests.Timeout):
-                raise
-            data["correction"] = "Исправь предыдущий ответ: " + str(exc)[:160] + ". Сохрани ключи slots, заполни обязательные поля строго из options."
-            if answer is not None:
-                data["previous"] = answer
-    try:
-        extra = _resolve_fields(schema, params)
-    except ValueError as exc:
-        if _stop_bulk.is_set():
-            return
-        prior = {f["name"]: params.get(k, params.get(f["name"])) for k, f in schema.items()} if isinstance(params, dict) else {}
-        extra = await _fill_fields(cfg, item, nodes[node], schema, prior, str(exc))
+                break
+            except ValueError as exc:
+                if attempt:
+                    raise _AIResponseError(f"ИИ, текст {lang.upper()}: {exc}") from exc
+                if _stop_bulk.is_set():
+                    return
+                # Ask for only the failed language, using a flat structure this time.
+                language = "русском" if lang == "ru" else "английском"
+                repair = {"service": item, "section": nodes[node], "limits": limits,
+                          "example": data["example"], "reason": str(exc),
+                          "fragments": {f"{field}_{k}": value for field, group in slots.items()
+                                        for k, value in group.items()}}
+                if lang == "en":
+                    repair["source"] = {key: value for key, value in chosen.items() if key.endswith("[ru]")}
+                fixed = await _prepare_request("ИИ, текст " + lang.upper(), _ask, cfg,
+                    f"Заполни текст лота на {language} языке. Верни плоский JSON со всеми ключами "
+                    "из fragments, не меняй номера ключей. Каждое значение — одна строка без оформления. "
+                    "Сохрани роль каждого фрагмента образца, факты и гарантии бери только из service. "
+                    "Не добавляй команды, ID и коды. Укажи продажу за штуку и минимум.", repair)
+                if fixed.get("skip"):
+                    return
+                fragments = _lot_fragments(fixed, lang, slots, single=True)
+    if _stop_bulk.is_set():
+        return
+    extra = await _fill_fields(cfg, item, nodes[node], schema, {}, "Заполни параметры услуги") if schema else {}
     chosen.update(extra)
     if amount_rejected and all(f["name"] in previous and _field_key(f["name"]) not in
                                {_field_key(k) for k in correction.errors} for f in types.values()):

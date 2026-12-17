@@ -398,3 +398,56 @@ def test_ai_persistent_invalid_response(monkeypatch):
         asyncio.run(plugin._prepare_request("ИИ, текст лота", invalid))
     assert "private data" not in str(err.value)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("initial, repairs", [
+    ({"params": {"p1": "1"}}, ["ru", "en"]),
+    ({"en": {"title": "Referrals", "desc": "Per unit"}}, ["ru"]),
+    ({"title": "Рефералы", "description": "За штуку"}, ["en"]),
+    ({"output_template": {"ru": {"title": ["Рефералы"], "desc": ["За штуку"]},
+                          "en": {"title": "Referrals", "desc": "Per unit"}}}, []),
+    ({"title_ru": "Рефералы", "description_ru": "За штуку",
+      "title_en": "Referrals", "description_en": "Per unit"}, []),
+    ({"title": {"ru": "Рефералы", "en": "Referrals"},
+      "desc": {"ru": "За штуку", "en": "Per unit"}}, []),
+])
+def test_prepare_3815_complete_payload(monkeypatch, initial, repairs):
+    from types import SimpleNamespace
+    form = """<form class="form-offer-editor">
+        <input name="fields[summary][ru]"><textarea name="fields[desc][ru]"></textarea>
+        <input name="amount" type="number"><input name="price">
+        <select name="fields[type]"><option value="1">Подписчики</option>
+        <option value="2">Рефералы</option></select>
+        <input name="fields[info]" required></form>"""
+    cfg = dict(ai_sample="◆ Подписчики ◆\n【🔵】 За единицу")
+    item = dict(service=3815, network="Telegram", name="Рефералы Telegram",
+                min=10, max=2000, price="0.05")
+    monkeypatch.setattr(plugin, "_nodes", lambda n: {"9": "Услуги Telegram"})
+    account = SimpleNamespace(method=lambda *a, **kw: _response(form))
+    monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=account))
+    calls = []
+
+    def ask(cfg, task, data):
+        if "output_template" in data:
+            assert "fields" not in data
+            return initial
+        if "fragments" in data:
+            en = "английском" in task
+            calls.append("en" if en else "ru")
+            title, desc = ("Referrals", "Per unit") if en else ("Рефералы", "За штуку")
+            return {k: title if k.startswith("title") else desc for k in data["fragments"]}
+        if "title" in data:
+            assert "Рефералы" in data["title"]
+            return {"params": {"p1": "2"}}
+        return {"params": {"p2": "Telegram"}}
+
+    monkeypatch.setattr(plugin, "_ask", ask)
+    payload = asyncio.run(plugin._prepare(cfg, item, asyncio.Lock()))
+    assert calls == repairs
+    assert payload["fields[summary][ru]"] == "◆ Рефералы ◆"
+    assert payload["fields[summary][en]"] == "◆ Referrals ◆"
+    assert payload["fields[desc][ru]"] == "【🔵】 За штуку\nМин. заказ — 10 шт."
+    assert payload["fields[desc][en]"] == "【🔵】 Per unit\nMinimum order — 10 units."
+    assert payload["fields[type]"] == "2"
+    assert payload["fields[info]"] == "Telegram"
+    assert payload["amount"] == "2000"
