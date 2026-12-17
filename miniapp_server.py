@@ -8,12 +8,13 @@ import io
 import hmac
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 from weakref import WeakValueDictionary
 
 from aiohttp import web
@@ -73,11 +74,40 @@ def parse_public_url(value: str) -> str:
     return value.rstrip("/") + "/"
 
 
-def load_market_data(runtime: AccountRuntime) -> dict[str, Any]:
+def load_market_data(runtime: AccountRuntime, part="both") -> dict[str, Any]:
     account = runtime.account
-    data: dict[str, Any] = {"orders": None, "lots": None}
+    data = load_orders(runtime) if part != "lots" else {}
+    if part == "orders":
+        return data
+    data["lots"] = None
     try:
-        cursor, orders, _, _ = account.get_sales()
+        profile = account.get_user(account.id)
+        data["lots"] = [
+            {
+                "id": str(lot.id),
+                "title": lot.title or lot.subcategory.name,
+                "category": lot.subcategory.category.name,
+                "section": lot.subcategory.name,
+                "price": float(lot.price) if lot.price is not None else None,
+                "currency": lot.currency.name,
+                "amount": lot.amount,
+                "auto": lot.auto,
+                "kind": lot.subcategory.type.name.lower(),
+            }
+            for lot in profile.get_lots()
+        ]
+    except Exception as exc:
+        logger.warning("Mini App listings failed (%s)", type(exc).__name__)
+    return data
+
+
+def load_orders(runtime, cursor=None):
+    data = {"orders": None}
+    skipped = []
+    try:
+        cursor, orders, _, _ = runtime.account.get_sales(start_from=cursor, locale="ru", dashboard_skipped=skipped)
+        data["orders_skipped"] = len(skipped)
+        data["next_cursor"] = str(cursor) if cursor else None
         data["has_more_orders"] = bool(cursor)
         data["orders"] = [
             {
@@ -89,32 +119,15 @@ def load_market_data(runtime: AccountRuntime) -> dict[str, Any]:
                 "date": (
                     order.date if order.date.tzinfo else order.date.replace(tzinfo=MOSCOW)
                 ).isoformat(),
-                "price": order.price,
+                "price": float(order.price),
                 "currency": order.currency.name,
             }
             for order in orders
         ]
-    except Exception:
-        logger.warning("Mini App could not load FunPay orders for account %s", runtime.account_key)
-
-    try:
-        profile = account.get_user(account.id)
-        data["lots"] = [
-            {
-                "id": str(lot.id),
-                "title": lot.title or lot.subcategory.name,
-                "category": lot.subcategory.category.name,
-                "section": lot.subcategory.name,
-                "price": lot.price,
-                "currency": lot.currency.name,
-                "amount": lot.amount,
-                "auto": lot.auto,
-                "kind": lot.subcategory.type.name.lower(),
-            }
-            for lot in profile.get_lots()
-        ]
-    except Exception:
-        logger.warning("Mini App could not load FunPay listings for account %s", runtime.account_key)
+        if skipped and not data["orders"]:
+            data["orders"] = None
+    except Exception as exc:
+        logger.warning("Mini App sales failed (%s)", type(exc).__name__)
     return data
 
 
@@ -124,10 +137,35 @@ def positive_id(raw: Any) -> int:
     raise ControlError("Неверный номер.")
 
 
+def message_time(raw):
+    value = str(raw or "").strip()
+    if re.fullmatch(r"\d{10}|\d{13}", value):
+        stamp = int(value) / (1000 if len(value) == 13 else 1)
+        return datetime.fromtimestamp(stamp, MOSCOW).strftime("%H:%M")
+    try:
+        date = datetime.fromisoformat(value)
+        return (date.astimezone(MOSCOW) if date.tzinfo else date).strftime("%H:%M")
+    except ValueError:
+        match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)", value)
+        return match[0].zfill(5) if match else None
+
+
 def message_data(message, account_id):
+    image = message.image_link
+    text = message.text or ""
+    if not image and re.fullmatch(r"https://\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?", text.strip(), re.I):
+        image = text.strip()
+    if image:
+        try:
+            image = urljoin("https://funpay.com/", image)
+            url = urlsplit(image)
+            if url.scheme != "https" or not re.fullmatch(r"(?:[\w-]+\.)*(?:funpay\.com|funpaycdn\.com|funpay\.ru)", url.hostname or ""):
+                image = None
+        except ValueError:
+            image = None
     return {"id": str(message.id), "author": message.author or "FunPay",
-            "mine": message.author_id == account_id, "text": message.text or "",
-            "image": message.image_link}
+            "mine": message.author_id == account_id, "text": "" if image == text.strip() else text,
+            "image": image, "time": message_time(getattr(message, "sent_at", None))}
 
 
 def edit_lot(account, lot_id, body):
@@ -175,17 +213,21 @@ class Dashboard:
         self.controls = Controls(manager)
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.market_cache: OrderedDict[
-            int, tuple[AccountRuntime, float, asyncio.Task[dict[str, Any]]]
+            tuple[int, str], tuple[AccountRuntime, float, asyncio.Task[dict[str, Any]]]
         ] = OrderedDict()
 
-    async def market_data(self, runtime: AccountRuntime) -> dict[str, Any]:
-        key = id(runtime)
+    async def market_data(self, runtime: AccountRuntime, part: str) -> dict[str, Any]:
+        key = (id(runtime), part)
         now = time.monotonic()
         entry = self.market_cache.get(key)
-        if entry is None or (entry[2].done() and now - entry[1] >= CACHE_SECONDS):
+        expired = entry and entry[2].done() and (
+            now - entry[1] >= CACHE_SECONDS or entry[2].cancelled() or entry[2].exception()
+            or entry[2].result().get(part) is None
+        )
+        if entry is None or expired:
             if sum(not task.done() for _, _, task in self.market_cache.values()) >= MAX_REFRESHES:
-                return {"orders": None, "lots": None}
-            task = asyncio.create_task(asyncio.to_thread(load_market_data, runtime))
+                return {part: None}
+            task = asyncio.create_task(asyncio.to_thread(load_market_data, runtime, part))
             self.market_cache[key] = (runtime, now, task)
         else:
             task = entry[2]
@@ -197,7 +239,7 @@ class Dashboard:
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=12)
         except TimeoutError:
-            return {"orders": None, "lots": None}
+            return {part: None}
 
     def identity(self, request: web.Request) -> dict[str, Any]:
         scheme, _, init_data = request.headers.get("Authorization", "").partition(" ")
@@ -264,14 +306,20 @@ class Dashboard:
         if action == "menu":
             result = await self.controls.menu(uid, runtime, body)
             if "tool" not in body:
-                self.market_cache.pop(id(runtime), None)
+                for part in ("orders", "lots"):
+                    self.market_cache.pop((id(runtime), part), None)
             return result
         account = runtime.account
         if action == "lot":
             result = await asyncio.to_thread(edit_lot, account, positive_id(body.get("lot")), body)
             if result.get("ok"):
-                self.market_cache.pop(id(runtime), None)
+                self.market_cache.pop((id(runtime), "lots"), None)
             return result
+        if action == "orders":
+            cursor = body.get("cursor")
+            if not isinstance(cursor, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", cursor):
+                raise ControlError("Неверная страница заказов.")
+            return await asyncio.to_thread(load_orders, runtime, cursor)
         if action == "chats":
             chats = await asyncio.to_thread(account.get_chats, True)
             return {"chats": [
@@ -304,7 +352,9 @@ class Dashboard:
                 if not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or len(image) > 4 * 1024**2:
                     raise ControlError("Выберите PNG или JPEG до 4 МБ.")
                 sent = await asyncio.to_thread(account.send_image, chat_id, io.BytesIO(image), chat.name)
-            return {"sent": message_data(sent, account.id)}
+            result = message_data(sent, account.id)
+            result["time"] = result["time"] or datetime.now(MOSCOW).strftime("%H:%M")
+            return {"sent": result}
         raise ControlError("Неизвестная операция.")
 
     async def snapshot(self, request: web.Request) -> web.Response:
@@ -329,7 +379,13 @@ class Dashboard:
             {"key": str(item["id"]), "name": item["label"]}
             for item in await self.db.list_marketplace_accounts(telegram_id, "funpay")
         ]
-        market = await self.market_data(runtime) if "fast" not in request.query else {"orders": None, "lots": None}
+        part = request.query.get("part")
+        if "fast" in request.query:
+            market = {"orders": None, "lots": None}
+        elif part in ("orders", "lots"):
+            market = await self.market_data(runtime, part)
+        else:
+            market = {**await self.market_data(runtime, "orders"), **await self.market_data(runtime, "lots")}
         if self.manager.get(telegram_id) is not runtime:
             return self.response({"error": "account_changed"}, status=409)
 
@@ -366,6 +422,8 @@ async def start_dashboard(
             "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": (
                 "default-src 'self'; script-src 'self' https://telegram.org; "
+                "img-src 'self' data: https://funpay.com https://*.funpay.com https://funpaycdn.com "
+                "https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru; "
                 "base-uri 'none'; object-src 'none'; "
                 "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
             ),
@@ -377,7 +435,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "hero.webp", "accent.webp", "winter.svg", "lights.svg"}:
+        if name not in {"app.css", "app.js", "brand.svg"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 
@@ -392,7 +450,7 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:chats|history|send|image|plugin|plugins|menu|settings|switch|lot}", dashboard.api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot}", dashboard.api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()

@@ -37,6 +37,17 @@ def _initial_lot_price(value: str | None) -> float:
     return float(value)
 
 
+def _message_time(row, parser):
+    for key in ("timestamp", "time", "date", "created_at"):
+        value = row.get(key)
+        if value and (":" in str(value) or re.fullmatch(r"\d{10}|\d{13}", str(value))):
+            return value
+    stamp = parser.select_one(".chat-msg-date, .chat-msg-time, time, [data-time], [data-timestamp]")
+    if stamp:
+        return (stamp.get("data-time") or stamp.get("data-timestamp") or stamp.get("datetime")
+                or stamp.get("title") or stamp.get_text(strip=True))
+
+
 class Account:
     """
     Класс для управления аккаунтом FunPay.
@@ -932,7 +943,7 @@ class Account:
                 if image_tag := parser.find("a", {"class": "chat-img-link"}):
                     image_name = image_tag.find("img")
                     image_name = image_name.get('alt') if image_name else None
-                    image_link = image_tag.get("href")
+                    image_link = image_tag.get("href") or (image_tag.img and image_tag.img.get("src"))
                 else:
                     message_text = parser.find("div", {"class": "chat-msg-text"}).text. \
                         replace(self.__bot_character, "", 1)
@@ -943,6 +954,7 @@ class Account:
             message_obj = types.Message(int(mes["id"]), message_text, chat_id, chat_name, interlocutor_id,
                                         self.username, self.id,
                                         mes["html"], image_link, image_name, tag=tag)
+            message_obj.sent_at = _message_time(mes, parser)
         if self.runner and is_private_chat and isinstance(chat_id, int):
             if add_to_ignore_list and message_obj.id:
                 self.runner.mark_as_by_bot(chat_id, message_obj.id)
@@ -1499,6 +1511,7 @@ class Account:
             raise exceptions.AccountNotInitiatedError()
 
         exclude_ids = exclude_ids or []
+        skipped = more_filters.pop("dashboard_skipped", None)
         _subcategories = more_filters.pop("sudcategories", None)
         subcategories = subcategories or _subcategories
         filters = {"id": id, "buyer": buyer, "state": state, "game": game, "section": section, "server": server,
@@ -1527,8 +1540,8 @@ class Account:
             if not username:
                 raise exceptions.UnauthorizedError(response)
 
-            header = parser.select_one("h1.page-header.page-header-no-hr")
-            if not header or header.text.strip().lower() not in ("мої продажі", "мои продажи", "my sales"):
+            header = parser.select_one("h1.page-header, h1")
+            if not header or not header.get_text(" ", strip=True).lower().startswith(("мої продажі", "мои продажи", "my sales")):
                 raise exceptions.UnauthorizedError(response)
 
         next_order_id = parser.find("input", {"type": "hidden", "name": "continue"})
@@ -1537,11 +1550,11 @@ class Account:
         order_divs = parser.find_all("a", {"class": "tc-item"})
         if not start_from:
             subcategories = dict()
-            app_data = json.loads(parser.find("body").get("data-app-data"))
+            app_data = json.loads(parser.find("body").get("data-app-data") or "{}")
             locale = app_data.get("locale")
             self.csrf_token = app_data.get("csrf-token") or self.csrf_token
             games_options = parser.find("select", attrs={"name": "game"})
-            if games_options:
+            if games_options and skipped is None:
                 games_options = games_options.find_all(lambda x: x.name == "option" and x.get("value"))
                 for game_option in games_options:
                     game_name = game_option.text
@@ -1572,30 +1585,42 @@ class Account:
                     continue
                 order_status = types.OrderStatuses.CLOSED
 
-            order_id = div.find("div", {"class": "tc-order"}).text[1:]
-            if order_id in exclude_ids:
+            try:
+                order_id = div.find("div", {"class": "tc-order"}).get_text(strip=True).lstrip("#")
+                if order_id in exclude_ids:
+                    continue
+
+                desc = div.select_one(".order-desc")
+                description = (desc.find("div") or desc).get_text(" ", strip=True)
+                tc_price = div.select_one(".tc-price").get_text(" ", strip=True)
+                price, currency = tc_price.rsplit(maxsplit=1)
+                price = float("".join(price.split()).replace(",", "."))
+                currency = parse_currency(currency)
+
+                buyer_div = div.select_one(".media-user-name [data-href], .media-user-name a[href], .media-user-name[data-href]")
+                buyer_username = buyer_div.text
+                buyer_id = int((buyer_div.get("data-href") or buyer_div["href"]).split("/users/")[1].split("/")[0])
+                section = div.select_one(".order-desc .text-muted, .text-muted")
+                subcategory_name = section.get_text(strip=True) if section else ""
+                subcategory = None
+                if subcategories:
+                    subcategory = subcategories.get(subcategory_name)
+
+                order_date_text = div.find("div", {"class": "tc-date-time"}).text
+                date_text = " ".join(order_date_text.split())
+                date_text = re.sub(r"^(Сегодня|Вчера|Today|Yesterday)", lambda m: m[0].lower(), date_text)
+                date_text = re.sub(r",?\s*(\d{1,2}:\d{2})(?::\d{2})?$", r", \1", date_text)
+                order_date = utils.parse_funpay_datetime(date_text)
+                id1, id2 = sorted([buyer_id, self.id])
+                chat_id = f"users-{id1}-{id2}"
+                order_obj = types.OrderShortcut(order_id, description, price, currency, buyer_username, buyer_id, chat_id,
+                                                order_status, order_date, subcategory_name, subcategory, str(div),
+                                                dont_search_amount=skipped is not None)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                if skipped is None:
+                    raise
+                skipped.append(True)
                 continue
-
-            description = div.find("div", {"class": "order-desc"}).find("div").text
-            tc_price = div.find("div", {"class": "tc-price"}).text
-            price, currency = tc_price.rsplit(maxsplit=1)
-            price = float(price.replace(" ", ""))
-            currency = parse_currency(currency)
-
-            buyer_div = div.find("div", {"class": "media-user-name"}).find("span")
-            buyer_username = buyer_div.text
-            buyer_id = int(buyer_div.get("data-href")[:-1].split("/users/")[1])
-            subcategory_name = div.find("div", {"class": "text-muted"}).text
-            subcategory = None
-            if subcategories:
-                subcategory = subcategories.get(subcategory_name)
-
-            order_date_text = div.find("div", {"class": "tc-date-time"}).text
-            order_date = utils.parse_funpay_datetime(order_date_text)
-            id1, id2 = sorted([buyer_id, self.id])
-            chat_id = f"users-{id1}-{id2}"
-            order_obj = types.OrderShortcut(order_id, description, price, currency, buyer_username, buyer_id, chat_id,
-                                            order_status, order_date, subcategory_name, subcategory, str(div))
             sales.append(order_obj)
 
         return next_order_id, sales, locale, subcategories
@@ -2178,7 +2203,7 @@ class Account:
             if mb_chat_is_private and (image_tag := parser.find("a", {"class": "chat-img-link"})):
                 image_name = image_tag.find("img")
                 image_name = image_name.get('alt') if image_name else None
-                image_link = image_tag.get("href")
+                image_link = image_tag.get("href") or (image_tag.img and image_tag.img.get("src"))
                 message_text = None
                 # "Отправлено_с_помощью_бота_FunPay_Cardinal.png", "funpay_cardinal_image.png"
                 if isinstance(image_name, str) and "funpay_cardinal" in image_name.lower():
@@ -2207,6 +2232,7 @@ class Account:
                                         None, author_id, i["html"], image_link, image_name,
                                         determine_msg_type=False,
                                         tag=tag)
+            message_obj.sent_at = _message_time(i, parser)
             message_obj.by_bot = by_bot
             message_obj.by_vertex = by_vertex
             message_obj.type = types.MessageTypes.NON_SYSTEM if author_id != 0 else message_obj.get_message_type()

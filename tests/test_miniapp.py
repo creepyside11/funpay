@@ -123,7 +123,11 @@ def test_installed_plugin_settings_use_real_handlers_and_isolated_drafts(tmp_pat
             module._pending_input = ("base", None)
             start = await menu(13, rt, {"tool": "plugin", "uuid": uuid})
             assert start["blocks"][0]["rows"]
-            prompt = await menu(13, rt, {"step": start["step"], "button": int(uuid == AUTO_SMM_PLUGIN_UUID)})
+            button = 0
+            if uuid == AUTO_SMM_PLUGIN_UUID:
+                button = next(b["id"] for row in start["blocks"][0]["rows"] for b in row
+                              if "API-токен" in b["label"])
+            prompt = await menu(13, rt, {"step": start["step"], "button": button})
             assert prompt["prompt"]
             result = await menu(13, rt, {"step": prompt["step"], "text": "test-secret-value"})
             assert module._pending_input == ("base", None)
@@ -185,4 +189,62 @@ def test_enabled_after_restart_registers_plugin_menu_once(tmp_path):
             assert len(facade.callback_handlers) == 1
         result = await dash.controls.menu(13, rt, {"tool": "plugin", "uuid": spec.uuid})
         assert "AutoSmm" in result["blocks"][0]["text"]
+    asyncio.run(run())
+
+
+def test_market_loads_partial_sales_independently():
+    from FunPayAPI.account import Account
+    from miniapp_server import load_market_data
+    page = """<html><body><div class="user-link-name">Seller</div><h1>Мои продажи</h1>
+    <select name="game"><option value="1">Old category</option></select>
+    <a class="tc-item"><div class="tc-order">#AB123456</div>
+      <div class="order-desc"><div>Услуга</div><div class="text-muted">Категория</div></div>
+      <div class="tc-price">1 250,50<span>₽</span></div>
+      <div class="media-user-name"><span data-href="/users/123">Buyer</span></div>
+      <div class="tc-date-time">Сегодня, 14:25</div>
+    </a><a class="tc-item">broken</a>
+    <input type="hidden" name="continue" value="ABC123"></body></html>"""
+    account = Account.__new__(Account)
+    account._Account__initiated = True
+    account._Account__default_locale = "ru"
+    account._Account__locale = "ru"
+    account.id = 42
+    account.csrf_token = "test"
+    account.method = Mock(return_value=NS(content=page.encode()))
+    account.get_user = Mock(side_effect=TimeoutError)
+    result = load_market_data(NS(account=account), "orders")
+    account.get_user.assert_not_called()
+    assert result["orders_skipped"] == 1
+    assert result["orders"][0]["price"] == 1250.5
+    assert result["orders"][0]["date"].endswith("14:25:00+03:00")
+    assert result["next_cursor"] == "ABC123"
+
+
+def test_chat_time_and_image():
+    from bs4 import BeautifulSoup
+    from FunPayAPI.account import _message_time
+    from miniapp_server import message_data
+    stamp = _message_time({}, BeautifulSoup('<span class="chat-msg-date">вчера, 9:17</span>', "lxml"))
+    msg = NS(id=91, author_id=1, author="Anna", image_link="/file/chat/123.jpg", text=None, sent_at=stamp)
+    assert message_data(msg, 1)["time"] == "09:17"
+    assert message_data(msg, 1)["image"] == "https://funpay.com/file/chat/123.jpg"
+    msg.sent_at = "2026-01-01T10:35:12Z"
+    msg.image_link = None
+    msg.text = "https://funpaycdn.com/photo.jpg"
+    result = message_data(msg, 1)
+    assert result["time"] == "13:35" and result["image"] == msg.text and not result["text"]
+    msg.text = "https://funpay.com.example.org/test.jpg"
+    assert message_data(msg, 1)["image"] is None
+    msg.sent_at = None
+    assert message_data(msg, 1)["time"] is None
+
+
+def test_order_cache_retries_after_failure_and_keeps_lots_separate():
+    async def run():
+        dash, rt = dashboard()
+        rt.account.get_sales.side_effect = [TimeoutError, (None, [], "ru", {})]
+        assert (await dash.market_data(rt, "orders"))["orders"] is None
+        assert (await dash.market_data(rt, "orders"))["orders"] == []
+        assert (await dash.market_data(rt, "lots"))["lots"] == []
+        assert rt.account.get_sales.call_count == 2
     asyncio.run(run())

@@ -51,6 +51,8 @@
   let lotFilter = "all";
   let visiblePage = "";
   let fetching = false;
+  let paging = null;
+  let statsPeriod = 7;
 
   function element(tag, classes, content) {
     const node = document.createElement(tag);
@@ -258,7 +260,7 @@
     const max = Math.max(1, ...days.map((day) => day.count));
     const total = days.reduce((sum, day) => sum + day.count, 0);
     byId("activity-count").textContent = formatNumber.format(total);
-    byId("activity-caption").textContent = partial ? "7 дней · по загруженным заказам" : "Заказы за 7 дней";
+    byId("activity-caption").textContent = partial || data.orders_skipped ? "7 дней · по загруженным заказам" : "Заказы за 7 дней";
     chart.replaceChildren(...days.map((day) => {
       const column = element("div", "chart-day");
       column.setAttribute("role", "img");
@@ -288,10 +290,92 @@
       String(value ?? "").toLowerCase().includes(query));
   }
 
+  async function loadMore() {
+    if (paging) return paging;
+    const cursor = data.next_cursor, current = data;
+    if (!cursor) return;
+    byId("more-orders").disabled = true;
+    paging = api("orders", {cursor}).then(page => {
+      if (current !== data || data.next_cursor !== cursor) return;
+      if (!Array.isArray(page.orders) || page.next_cursor === cursor) throw Error("Не удалось загрузить следующую страницу.");
+      const orders = new Map(data.orders.map(o => [o.id,o]));
+      page.orders.forEach(o => orders.set(o.id,o));
+      if (orders.size === data.orders.length && page.next_cursor) throw Error("FunPay повторил страницу продаж.");
+      data.orders = [...orders.values()];
+      data.orders_skipped = (data.orders_skipped || 0) + (page.orders_skipped || 0);
+      data.next_cursor = page.next_cursor;
+      data.has_more_orders = !!page.next_cursor;
+      drawOrders();
+      drawActivity();
+    }).finally(() => { paging = null; byId("more-orders").disabled = false; });
+    return paging;
+  }
+
+  function showStats() {
+    if (!data.account) return showNotice(dataMessage([], "Подключите FunPay."));
+    if (!panel.open) panel.showModal();
+    const version = ++panelVersion, content = byId("panel-content");
+    byId("panel-title").textContent = "Статистика продаж";
+    errorAt("panel-error");
+    const filters = element("div","filters periods");
+    for (const [days,label] of [[1,"24 ч"],[7,"7 дн."],[30,"30 дн."],[90,"90 дн."],[365,"Год"],[0,"Всё время"]]) {
+      const b = element("button","",label);
+      b.setAttribute("aria-pressed", String(statsPeriod === days));
+      b.onclick = () => { statsPeriod = days; showStats(); };
+      filters.append(b);
+    }
+    const result = element("div","stats-result");
+    content.replaceChildren(filters,result);
+    const since = statsPeriod ? Date.now() - statsPeriod * 86400000 : 0;
+    function draw() {
+      if (!Array.isArray(data.orders)) {
+        result.replaceChildren(element("p","empty", dataMessage(data.orders, "")));
+        return false;
+      }
+      const orders = data.orders.filter(o => Date.parse(o.date) >= since);
+      const more = data.next_cursor && !data.orders.some(o => Date.parse(o.date) < since);
+      const closed = orders.filter(o => o.status === "closed");
+      const revenue = new Map();
+      for (const o of closed) revenue.set(o.currency, (revenue.get(o.currency) || 0) + Number(o.price));
+      const rows = element("dl");
+      for (const [label,value] of [
+        ["Выручка", [...revenue].map(([c,n]) => money(n,c)).join(" · ") || "0"],
+        ["Заказы",orders.length],["Закрыты",closed.length],
+        ["Оплачены", orders.filter(o => o.status === "paid").length],
+        ["Возвраты",orders.filter(o => o.status.includes("refund")).length],
+        ["Покупатели",new Set(orders.map(o => o.buyer).filter(Boolean)).size]]) {
+        const row = element("div");
+        row.append(element("dt","",label),element("dd","",value));
+        rows.append(row);
+      }
+      result.replaceChildren(rows,element("p","row-meta","Выручка по закрытым заказам"));
+      if (data.orders_skipped || more) result.append(element("p","loading",
+        more ? "Загружаем остальные заказы…" : "Часть заказов недоступна"));
+      return more;
+    }
+    (async () => {
+      try {
+        let pages = 0;
+        while (panel.open && version === panelVersion && draw()) {
+          if (++pages > 200) throw Error("Показаны данные по загруженным страницам.");
+          await loadMore();
+        }
+      } catch (e) {
+        if (version === panelVersion) {
+          result.querySelector(".loading")?.remove();
+          errorAt("panel-error", "Данные неполные. " + e.message);
+        }
+      }
+    })();
+  }
+
   function drawOrders() {
     const orders = (data.orders || []).filter(orderMatches);
     renderRows(byId("orders-list"), orders, orderRow, dataMessage(data.orders, "Заказы не найдены"));
-    byId("order-subtitle").textContent = data.has_more_orders ? "Последняя страница продаж FunPay" : "Последние продажи на FunPay";
+    byId("more-orders").hidden = !data.next_cursor;
+    byId("more-orders").disabled = !!paging;
+    byId("order-subtitle").textContent = data.orders_skipped
+      ? "Неполные данные · пропущено строк " + data.orders_skipped : "Последние продажи на FunPay";
   }
 
   function drawLots() {
@@ -513,13 +597,29 @@
     const messages = [...c.messages.values()].sort((a,b) => Number(a.id) - Number(b.id));
     renderRows(byId("messages"),messages,m => {
       const bubble = element("div","bubble" + (m.mine ? " mine" : ""));
-      bubble.append(element("small","",m.mine ? "Вы" : m.author),element("p","",m.text));
-      if (m.image) {
-        const link = element("a","text-link","Открыть изображение ↗");
-        if (/^https:\/\//i.test(m.image)) {
-          link.href = m.image; link.target = "_blank"; link.rel = "noopener noreferrer";
-          bubble.append(link);
-        }
+      const meta = element("small");
+      meta.append(element("span","",m.mine ? "Вы" : m.author));
+      if (m.time) {
+        const time = element("time","",m.time);
+        time.dateTime = m.time;
+        time.title = "Время отправки · МСК";
+        meta.append(time);
+      }
+      bubble.append(meta);
+      if (m.text && m.text !== m.image) bubble.append(element("p","",m.text));
+      if (m.image && (/^https:\/\//i.test(m.image) || (demo && m.image === "/miniapp/brand.svg"))) {
+        const link = element("a","chat-image");
+        link.href = m.image;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const photo = element("img");
+        photo.alt = "Фото в чате";
+        photo.loading = "lazy";
+        photo.referrerPolicy = "no-referrer";
+        photo.onerror = () => link.replaceChildren(element("span","text-link","Фото недоступно · Открыть оригинал"));
+        photo.src = m.image;
+        link.append(photo);
+        bubble.append(link);
       }
       return bubble;
     }, "Сообщений пока нет.");
@@ -537,7 +637,10 @@
       const list = byId("timeline");
       const stick = !c.messages.size || list.scrollHeight - list.scrollTop - list.clientHeight < 60;
       if (!c.messages.size || older) byId("older").hidden = demo || !messages.length;
-      messages.forEach(m => c.messages.set(m.id,m));
+      messages.forEach(m => {
+        if (!m.time) m.time = c.messages.get(m.id)?.time;
+        c.messages.set(m.id,m);
+      });
       displayMessages(c,stick,older);
       if (!c.sendFailed) errorAt("chat-error");
     } catch (e) {
@@ -568,7 +671,7 @@
         if (conversation !== c) return;
         sent = (await api("image",{chat:c.chat.id,image})).sent;
       } else if (demo) {
-        sent = {id:String(Date.now()),text,mine:true};
+        sent = {id:String(Date.now()),text,mine:true,time:new Date().toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit",timeZone:moscow})};
         demoMessages.get(c.chat.id).push(sent);
       } else sent = (await api("send",{chat:c.chat.id,text})).sent;
       if (conversation !== c) return;
@@ -609,18 +712,21 @@
     if (demo) {
       chats = ["FrostFox","arcadia","wintercat","redfall"].map((name,i) => {
         const text = ["Добрый вечер! Товар в наличии?","Спасибо, всё получил!","Когда будет пополнение?","Заказ оплатил"][i];
-        demoMessages.set(String(i), [{id:"1",text,author:name}]);
+        const messages = [{id:"1",text,author:name,time:"14:05"}];
+        if (i === 0) messages.unshift({id:"0",image:"/miniapp/brand.svg",author:name,time:"14:04"});
+        demoMessages.set(String(i), messages);
         return {id:String(i),name,text,unread:i%2===0};
       });
       plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin"].map((name,i) => ({
-        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.1.0","1.0.0","1.0.0"][i],
+        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.3.0","1.0.0","1.0.0"][i],
         description:["Помощник покупателям выбранных лотов","Автоматические SMM-заказы","Ответ на команду #status","Массовое управление лотами"][i]
       }));
     }
-    document.querySelectorAll("[data-tool]").forEach(node => node.onclick = () => openPanel(node.textContent.trim(),{tool:node.dataset.tool}));
+    document.querySelectorAll("[data-tool]").forEach(node => node.onclick = node.dataset.tool === "statistics" ? showStats : () => openPanel(node.textContent.trim(),{tool:node.dataset.tool}));
     document.querySelectorAll('a[href^="#"]').forEach(link => link.addEventListener("click", event => {
       if (link.hash.slice(1) === visiblePage) { event.preventDefault(); scrollTo(0,0); }
     }));
+    byId("more-orders").onclick = () => loadMore().catch(e => showNotice(e.message));
     byId("panel-close").onclick = () => panel.close();
     panel.onclose = async () => {
       panelVersion++;
@@ -771,13 +877,32 @@
       }
       if (!data.account) return;
       const version = settingsVersion;
-      const snapshot = await api("snapshot");
-      if (snapshot.account?.key !== data.account.key) resetPrivate();
-      else if (version !== settingsVersion) snapshot.settings = data.settings;
-      data = snapshot;
+      const accountKey = data.account.key;
+      const results = await Promise.allSettled(["orders","lots"].map(async part => {
+        const snapshot = await api("snapshot?part=" + part);
+        if (snapshot.account?.key !== accountKey || data.account?.key !== accountKey) {
+          resetPrivate();
+          data = { state:"unavailable", settings:{}, orders:null, lots:null };
+          throw Error("Аккаунт изменился. Обновите кабинет.");
+        }
+        if (!Array.isArray(snapshot[part])) throw Error(part === "orders" ? "Продажи недоступны" : "Лоты недоступны");
+        data.account = snapshot.account;
+        if (version === settingsVersion) data.settings = snapshot.settings;
+        data[part] = snapshot[part];
+        if (part === "orders") {
+          data.next_cursor = snapshot.next_cursor;
+          data.has_more_orders = snapshot.has_more_orders;
+          data.orders_skipped = snapshot.orders_skipped;
+          if (panel.open && byId("panel-title").textContent === "Статистика продаж") showStats();
+        }
+        render();
+      }));
       fetching = false;
       render();
-      byId("feedback").textContent = "Данные обновлены.";
+      const errors = results.filter(r => r.status === "rejected").map(r => r.reason.message);
+      if (errors.length) showNotice([...new Set(errors)].join(" · ") + ". Повторите обновление.");
+      else byId("feedback").textContent = "Данные обновлены.";
+      if (panel.open && !data.orders && byId("panel-title").textContent === "Статистика продаж") showStats();
     } catch (e) {
       if (data.state === "loading") {
         data = { state: "unavailable", account: null, orders: null, lots: null, settings: {} };
@@ -831,8 +956,8 @@
   if (telegram?.initData && !demo) {
     telegram.ready();
     telegram.expand();
-    telegram.setHeaderColor("#081924");
-    telegram.setBackgroundColor("#081924");
+    telegram.setHeaderColor("#0b1019");
+    telegram.setBackgroundColor("#0b1019");
   }
   setup();
   navigate();
