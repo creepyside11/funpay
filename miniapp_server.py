@@ -598,6 +598,13 @@ class Dashboard:
                 raise ControlError("Лимит доступов или аккаунт недоступен. Отзовите ненужные приглашения.")
             token, _ = issued
             link = f"https://t.me/{username}?start=fpview_{token}"
+        elif operation == "rename":
+            if runtime.telegram_id != uid:
+                raise ControlError("Менять имена участников может только владелец.")
+            try:
+                await sharing.rename(self.db, uid, key, body.get("id"), body.get("name"))
+            except ValueError as exc:
+                raise ControlError(str(exc)) from exc
         elif operation == "revoke":
             if not await sharing.revoke(self.db, uid, key, body.get("id")):
                 raise ControlError("Доступ уже отозван или недоступен.")
@@ -606,6 +613,8 @@ class Dashboard:
         rows = await sharing.list_owned(self.db, uid, key)
         return {"permissions": sharing.PERMISSIONS, "requires": sharing.REQUIRES, "link": link,
                 "access": [{"id": row["id"], "guest": str(row["guest_id"]) if row["guest_id"] else None,
+                            "name": sharing.member_name(row["guest_id"], row.get("alias"), row.get("guest_name")),
+                            "alias": row.get("alias") if row["guest_id"] else None,
                             "target": str(row["target_id"]) if row.get("target_id") else None,
                             "expires": row["invite_until"].isoformat(), "permissions": row["permissions"]}
                            for row in rows]}

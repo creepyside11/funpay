@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import re
 
+from miniapp_sharing import member_name
+
 DB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS funpay_dashboard_team_orders (
     account_id BIGINT NOT NULL REFERENCES marketplace_accounts(id) ON DELETE CASCADE,
@@ -28,16 +30,18 @@ HISTORY_LIMIT = 250
 
 OWNER_MEMBERS = """
     SELECT DISTINCT ON (g.guest_id) g.guest_id,
-           NULLIF(btrim(to_jsonb(g)->>'guest_name'), '') AS guest_name
+           NULLIF(btrim(g.guest_name), '') AS guest_name, n.alias
       FROM funpay_dashboard_grants g JOIN marketplace_accounts a ON a.id=g.account_id
+      LEFT JOIN funpay_dashboard_guest_aliases n ON n.account_id=a.id AND n.guest_id=g.guest_id
      WHERE a.id=$1 AND a.telegram_id=$2 AND a.marketplace='funpay' AND a.enabled
        AND g.guest_id IS NOT NULL AND g.guest_id<>$2
-     ORDER BY g.guest_id, (NULLIF(btrim(to_jsonb(g)->>'guest_name'), '') IS NOT NULL) DESC, g.created_at DESC
+     ORDER BY g.guest_id, (NULLIF(btrim(g.guest_name), '') IS NOT NULL) DESC, g.created_at DESC, g.id
 """
 
 OWNER_RECORDS = """
-    SELECT r.order_id, r.assignee_id, r.paid_at, r.version
+    SELECT r.order_id, r.assignee_id, r.paid_at, r.version, n.alias
       FROM funpay_dashboard_team_orders r JOIN marketplace_accounts a ON a.id=r.account_id
+      LEFT JOIN funpay_dashboard_guest_aliases n ON n.account_id=a.id AND n.guest_id=r.assignee_id
      WHERE a.id=$1 AND a.telegram_id=$2 AND a.marketplace='funpay' AND a.enabled
        AND ($3::text[] IS NULL OR r.order_id=ANY($3))
      ORDER BY r.updated_at DESC, r.order_id
@@ -110,13 +114,14 @@ def display_name(ident, verified=None):
     return verified or f"Участник · {ident}"
 
 
-def output(row, names):
+def output(row, names, *, include_alias=False):
     assignee_id = row["assignee_id"]
     marked = row["paid_at"]
+    name = row.get("alias") if include_alias else None
     return {
         "order_id": row["order_id"],
         "assignee_id": str(assignee_id) if assignee_id is not None else None,
-        "assignee_name": names.get(assignee_id) or (display_name(assignee_id) if assignee_id is not None else None),
+        "assignee_name": name or names.get(assignee_id) or member_name(assignee_id),
         "paid": marked is not None,
         "paid_at": marked.isoformat() if marked is not None else None,
         "version": row["version"],
@@ -126,11 +131,11 @@ def output(row, names):
 async def list_owned(db, owner, account, payload):
     wanted = order_ids(payload)
     members = await db.fetch(OWNER_MEMBERS, account, owner)
-    names = {row["guest_id"]: display_name(row["guest_id"], row["guest_name"]) for row in members}
+    names = {row["guest_id"]: member_name(row["guest_id"], row.get("alias"), row["guest_name"]) for row in members}
     rows = await db.fetch(OWNER_RECORDS, account, owner, wanted, HISTORY_LIMIT)
     return {
         "members": [{"id": str(ident), "name": label} for ident, label in names.items()],
-        "records": [output(row, {**names, owner: "Я"}) for row in rows],
+        "records": [output(row, {**names, owner: "Я"}, include_alias=True) for row in rows],
         "self_id": str(owner),
     }
 
@@ -172,7 +177,7 @@ async def set_owned(db, owner, runtime, payload, is_current):
     if not valid:
         raise ValueError("Не удалось подтвердить, что это заказ выбранного продавца FunPay.")
     members = await db.fetch(OWNER_MEMBERS, runtime.account_key, owner) if ident not in (None, owner) else []
-    names = {member["guest_id"]: display_name(member["guest_id"], member["guest_name"]) for member in members}
+    names = {member["guest_id"]: member_name(member["guest_id"], member.get("alias"), member["guest_name"]) for member in members}
     if not is_current():
         raise ValueError("Аккаунт изменился. Обновите список заказов.")
     row = await db.fetchrow(SAVE, runtime.account_key, owner, ref, ident, paid, version, str(runtime.account.id))

@@ -564,6 +564,7 @@
     const state = teamOrders;
     const visible = teamEnabled();
     byId("team-orders-tools").hidden = !visible;
+    byId("team-member-names").hidden = !visible || guest;
     byId("team-orders-filters").hidden = !visible || !state.ready || guest;
     byId("team-orders-caption").textContent = guest
       ? "Ваши назначения • только просмотр"
@@ -589,8 +590,8 @@
     const scoped = !!ids?.length;
     paintTeamOrders();
     try {
-      const result = demo ? {members:[{id:"1",name:"Вы"},{id:"2",name:"Алексей"},{id:"3",name:"Мария"}],
-        self_id:"1", records:[...state.records.values()]} : await api("team-orders", {
+      const result = demo ? {members:[{id:"1",name:"Вы"},...Object.entries(demoTeamNames).map(([id,name])=>({id,name:demoNames.get(id) || name}))],
+        self_id:"1", records:[...state.records.values()].map(record=>({...record,assignee_name:demoNames.get(record.assignee_id) || demoTeamNames[record.assignee_id] || record.assignee_name}))} : await api("team-orders", {
           operation:"list", ...(scoped ? {order_ids:ids} : {})
         });
       if (state !== teamOrders || data.account?.key !== key) return false;
@@ -843,7 +844,7 @@
     for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet"), confirmationSheet]) if (modal.open) modal.close();
     confirmationList = {orders:[], cursor:null, ready:false, loading:false, key:null, skipped:0, error:""};
     quickRevision++; quickKey=null; quickData=[]; quickLoaded=false; quickLoading=false; quickError="";
-    accessVersion++; accessData = null; accessLoading = false;
+    accessVersion++; accessData = null; accessLoading = false; accessRename = null;
     conversation = null;
     chats = []; plugins = [];
     for (const id of ["chat-list", "plugin-list", "panel-content", "messages", "detail-content"]) byId(id).replaceChildren();
@@ -1000,13 +1001,15 @@
     edit_lots:"Редактирование", publish_lots:"Публикация", raise_lots:"Поднятие", chats:"Чтение чатов", reply:"Ответы",
   };
   let accessData = null, accessKey = null, accessVersion = 0, accessTab = "active", accessLoading = false;
+  let accessRename = null;
+  const demoNames = new Map(), demoTeamNames = {"2":"Алексей","3":"Мария"};
   const inviteSheet = byId("invite-sheet"), inviteBody = byId("invite-sheet-body");
 
   function demoAccess() {
     return { permissions:accessShort, requires:{ refunds:"orders", edit_lots:"lots",publish_lots:"lots",raise_lots:"lots",reply:"chats" },
       access:[
-        { id:"sample-1",guest:"78632104",permissions:["orders","lots","edit_lots"] },
-        { id:"sample-2",guest:"59945128",permissions:["chats","reply"] },
+        { id:"sample-1",guest:"2",name:demoNames.get("2") || demoTeamNames["2"],alias:demoNames.get("2") || null,permissions:["orders","lots","edit_lots"] },
+        { id:"sample-2",guest:"3",name:demoNames.get("3") || demoTeamNames["3"],alias:demoNames.get("3") || null,permissions:["chats","reply"] },
         { id:"sample-3",guest:null,target:"82001004",expires:new Date(Date.now()+23*3600000).toISOString(),
           permissions:["orders","balance","lots"] },
       ] };
@@ -1042,8 +1045,8 @@
       const live = Boolean(entry.guest), row = element("article","access-member");
       const heading = element("div","access-member-head");
       const info = element("div","access-member-label");
-      const title = live ? "Telegram ID " + entry.guest : entry.target ? "Для ID " + entry.target : "Приглашение по ссылке";
-      info.append(element("h3","",title),element("p","",live ? "Доступ к " + data.account.name : "Истекает " + dateLabel(entry.expires, formatDate)));
+      const title = live ? entry.alias || entry.name || "Участник" : entry.target ? "Для ID " + entry.target : "Приглашение по ссылке";
+      info.append(element("h3","",title),element("p",live ? "access-telegram-id" : "",live ? "Telegram ID: " + entry.guest : "Истекает " + dateLabel(entry.expires, formatDate)));
       heading.append(tile(live ? "user" : "link", live ? "blue" : "amber"), info,
         element("span","access-state "+(live?"active":"waiting"),live?"Активен":"Ожидает"));
       const details = element("div","access-member-foot"), chips = element("div","access-chips");
@@ -1060,17 +1063,89 @@
           byId("feedback").textContent = live ? "Доступ отозван." : "Приглашение отменено.";
         } catch(e) { errorAt("access-error",e.message); }
       },"access-revoke");
-      details.append(chips,revoke);
+      const actions = element("div","access-member-actions");
+      if (live) {
+        const rename = element("button","access-rename",entry.alias ? "Переименовать" : "Задать имя");
+        rename.type = "button";
+        rename.onclick = () => {
+          accessRename = {id:entry.id,draft:entry.alias || "",busy:false,error:""};
+          drawAccess();
+          byId("access-member-name")?.focus();
+        };
+        actions.append(rename);
+      }
+      actions.append(revoke);
+      details.append(chips,actions);
       row.append(heading,details);
+      if (live && accessRename?.id === entry.id) row.append(memberNameEditor(entry));
       return row;
     }));
+  }
+
+  function memberNameEditor(entry) {
+    const edit = accessRename;
+    const form = element("form","access-member-editor");
+    const label = element("label","","Имя участника");
+    label.htmlFor = "access-member-name";
+    const field = element("input");
+    field.id = "access-member-name";
+    field.type = "text";
+    field.autocomplete = "off";
+    field.maxLength = 64;
+    field.value = edit.draft;
+    field.placeholder = "Например, Катя";
+    field.disabled = edit.busy;
+    field.setAttribute("aria-describedby","access-member-name-hint");
+    const hint = element("p","","Это имя будет видно в списке команды и заказах. Пустое поле возвращает имя из Telegram.");
+    hint.id = "access-member-name-hint";
+    const error = element("p","access-error",edit.error);
+    error.setAttribute("role","alert");
+    error.hidden = !edit.error;
+    const actions = element("div","access-member-actions");
+    const cancel = element("button","button button-secondary","Отмена");
+    cancel.type = "button";
+    cancel.disabled = edit.busy;
+    cancel.onclick = () => {accessRename = null; drawAccess();};
+    const save = element("button","button button-primary","Сохранить имя");
+    save.type = "submit";
+    const sync = () => {save.disabled = edit.busy || field.value.trim() === (entry.alias || "");};
+    field.oninput = () => {edit.draft = field.value; sync();};
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (save.disabled || edit !== accessRename || guest || !data.account) return;
+      const key = data.account.key, name = field.value.trim();
+      edit.busy = true; edit.error = ""; drawAccess();
+      try {
+        if (demo) {
+          if (name) demoNames.set(entry.guest,name);
+          else demoNames.delete(entry.guest);
+        }
+        const state = demo ? demoAccess() : await api("access",{operation:"rename",id:entry.id,name});
+        if (key !== data.account?.key || key !== accessKey) return;
+        accessVersion++; accessLoading = false; accessData = state;
+        if (accessRename === edit) accessRename = null;
+        drawAccess();
+        // Keep assignments, invalidate the member-name cache; Orders reloads on entry.
+        if (demo && teamOrders.key === key) await loadTeamOrders(true);
+        else if (teamOrders.key === key) teamOrders = newTeamOrders();
+        byId("feedback").textContent = name ? "Имя участника сохранено." : "Возвращено имя из Telegram.";
+      } catch (e) {
+        if (accessRename === edit) edit.error = e.message;
+      } finally {
+        if (accessRename === edit) {edit.busy = false; drawAccess();}
+      }
+    };
+    sync();
+    actions.append(cancel,save);
+    form.append(label,field,hint,error,actions);
+    return form;
   }
 
   async function loadAccess(force = false) {
     if (guest || visiblePage !== "access") return;
     const key = data.account?.key || (demo ? "demo" : null);
     if (key !== accessKey) {
-      accessVersion++; accessLoading = false; accessKey = key; accessData = null; accessTab = "active";
+      accessVersion++; accessLoading = false; accessKey = key; accessData = null; accessTab = "active"; accessRename = null;
     }
     if (!data.account || (!force && (accessLoading || accessData))) return drawAccess();
     const version = ++accessVersion;
@@ -1767,6 +1842,7 @@
     byId("access-invite").onclick = openInviteComposer;
     byId("access-active-tab").onclick = () => { accessTab = "active"; drawAccess(); };
     byId("access-invited-tab").onclick = () => { accessTab = "invited"; drawAccess(); };
+    byId("team-member-names").onclick = () => { accessTab = "active"; };
     byId("invite-sheet-close").onclick = () => inviteSheet.close();
     inviteSheet.onclose = () => inviteBody.replaceChildren();
     byId("shared-raise").onclick = async () => {
@@ -1945,7 +2021,7 @@
     const days = [0, 0, 0, 0, 1, 1, 2, 2, 2, 3, 4, 4, 5, 6, 6];
     return {
       state: "demo",
-      account: { id: "200", name: "EmeraldShop", balance: 24860, currency: "RUB", active_sales: 4 },
+      account: { id: "200", key: "demo", name: "EmeraldShop", balance: 24860, currency: "RUB", active_sales: 4 },
       orders: purchases.map(([product, buyer, status], index) => ({
         id: "FP" + (94219 - index), title: catalog[product][0], buyer, status,
         category: catalog[product][1], price: catalog[product][3], currency: "RUB",
@@ -2056,6 +2132,7 @@
     if (page === "orders") void loadTeamOrders(true);
     loadList();
     if (page === "access") void loadAccess(true);
+    else if (!accessRename?.busy) accessRename = null;
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;
     for (const link of document.querySelectorAll("[data-nav]")) {
       if (link.dataset.nav === (page === "access" ? "bot" : page)) link.setAttribute("aria-current", "page");

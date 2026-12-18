@@ -358,3 +358,14 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
 .team-editor-hint{min-height:1.45em;margin:0}
 .team-editor-save{width:100%;min-height:46px}
 @media (max-width:380px){.team-order-meta{padding-inline-start:0}.team-edit-button{margin-left:0}}
+
+/* Access names are optional operator labels; keep Telegram IDs secondary. */
+.access-member-label p.access-telegram-id{font-size:11px;color:#99aec8;font-variant-numeric:tabular-nums}
+.access-member-actions,.team-orders-tools-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;min-width:0}
+.access-rename,.team-member-names{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:5px 9px;border:1px solid #45698f;border-radius:9px;background:#1a3351;color:#d4e9ff;font:inherit;font-size:12px;font-weight:650;text-align:center}
+.access-rename:hover,.team-member-names:hover{background:#23496f}
+.access-member-editor{display:grid;gap:7px;padding:10px;border:1px solid #466184;border-radius:10px;background:#182a42}
+.access-member-editor label{font-size:13px;font-weight:700}
+.access-member-editor input{min-width:0;min-height:44px;padding:8px 10px;border:1px solid #607c9d;border-radius:8px;background:#142236;color:#edf6ff;font:inherit;font-size:16px}
+.access-member-editor p:not(.access-error){margin:0;color:#c5d6e9;font-size:12px;line-height:1.45}
+@media(max-width:380px){.team-orders-header{align-items:flex-start}.team-orders-tools-actions{flex-wrap:nowrap}.team-member-names{max-width:90px}}

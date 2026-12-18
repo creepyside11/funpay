@@ -37,6 +37,12 @@ ALTER TABLE funpay_dashboard_grants ADD COLUMN IF NOT EXISTS target_id BIGINT;
 ALTER TABLE funpay_dashboard_grants ADD COLUMN IF NOT EXISTS guest_name TEXT;
 CREATE INDEX IF NOT EXISTS dashboard_grants_account_idx ON funpay_dashboard_grants(account_id);
 CREATE INDEX IF NOT EXISTS dashboard_grants_guest_idx ON funpay_dashboard_grants(guest_id);
+CREATE TABLE IF NOT EXISTS funpay_dashboard_guest_aliases (
+    account_id BIGINT NOT NULL REFERENCES marketplace_accounts(id) ON DELETE CASCADE,
+    guest_id BIGINT NOT NULL CHECK (guest_id > 0),
+    alias TEXT NOT NULL CHECK (char_length(alias) BETWEEN 1 AND 64),
+    PRIMARY KEY (account_id, guest_id)
+);
 """
 
 
@@ -60,12 +66,67 @@ def hash_token(token):
 
 async def list_owned(db, owner_id, account_id):
     return await db.fetch("""
-        SELECT g.id, g.guest_id, g.target_id, g.permissions, g.invite_until
+        SELECT g.id, g.guest_id, g.target_id, g.permissions, g.invite_until,
+               preferred.guest_name, n.alias
           FROM funpay_dashboard_grants g JOIN marketplace_accounts a ON a.id=g.account_id
+          LEFT JOIN funpay_dashboard_guest_aliases n ON n.account_id=a.id AND n.guest_id=g.guest_id
+          LEFT JOIN LATERAL (
+              SELECT same.guest_name FROM funpay_dashboard_grants same
+               WHERE same.account_id=a.id AND same.guest_id=g.guest_id
+                 AND NULLIF(btrim(same.guest_name), '') IS NOT NULL
+               ORDER BY same.created_at DESC, same.id LIMIT 1
+          ) preferred ON TRUE
          WHERE a.id=$1 AND a.telegram_id=$2 AND a.marketplace='funpay' AND a.enabled
            AND (g.guest_id IS NOT NULL OR g.invite_until > NOW())
          ORDER BY g.created_at DESC
     """, account_id, owner_id)
+
+
+def normalize_alias(value):
+    if (not isinstance(value, str) or len(value) > 256
+            or any(unicodedata.category(char).startswith("C")
+                   or unicodedata.category(char) in {"Zl", "Zp"} for char in value)):
+        raise ValueError("Введите имя без управляющих символов (до 64 символов).")
+    result = " ".join(value.split())
+    if len(result) > 64:
+        raise ValueError("Имя участника должно быть не длиннее 64 символов.")
+    return result or None
+
+
+def member_name(guest_id, alias=None, verified=None):
+    if guest_id is None:
+        return None
+    return alias or verified_guest_name(verified) or f"Участник · {guest_id}"
+
+
+# Authorization, write, and the decision about whether clearing was allowed are
+# derived from the same locked grant. Aliases deliberately outlive their grant
+# for seller-only accounting history; deletion of the seller account erases them.
+RENAME = """
+    WITH accepted AS MATERIALIZED (
+        SELECT a.id AS account_id, g.guest_id
+          FROM marketplace_accounts a JOIN funpay_dashboard_grants g ON g.account_id=a.id
+         WHERE a.id=$1 AND a.telegram_id=$2 AND a.marketplace='funpay' AND a.enabled
+           AND g.id=$3 AND g.guest_id IS NOT NULL AND g.guest_id<>$2
+         FOR SHARE OF a,g
+    ), named AS (
+        INSERT INTO funpay_dashboard_guest_aliases(account_id,guest_id,alias)
+        SELECT account_id,guest_id,$4 FROM accepted WHERE $4::text IS NOT NULL
+        ON CONFLICT(account_id,guest_id) DO UPDATE SET alias=EXCLUDED.alias
+    ), cleared AS (
+        DELETE FROM funpay_dashboard_guest_aliases n USING accepted
+         WHERE $4::text IS NULL AND n.account_id=accepted.account_id AND n.guest_id=accepted.guest_id
+    )
+    SELECT guest_id FROM accepted
+"""
+
+
+async def rename(db, owner_id, account_id, ident, value):
+    if not isinstance(ident, str) or not GRANT.fullmatch(ident):
+        raise ValueError("Участник недоступен.")
+    alias = normalize_alias(value)
+    if not await db.fetchrow(RENAME, account_id, owner_id, ident, alias):
+        raise ValueError("Имя можно изменить только участнику, который принял доступ к этому аккаунту.")
 
 
 async def issue(db, owner_id, account_id, permissions, target_id=None):
