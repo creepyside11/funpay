@@ -7,20 +7,24 @@ import logging
 import re
 import secrets
 import time
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from threading import Event, Lock
 from concurrent.futures import CancelledError, Future
 from typing import Any
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import requests
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 from FunPayAPI.common.exceptions import MessageNotDeliveredError
+from FunPayAPI.common.order_evidence import offer_values
 from ready_plugins import auto_smm_order as identities
 
 
 NAME = "AutoSmm"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -42,8 +46,12 @@ _futures: set[Future[Any]] = set()
 _running_job_ids: set[int] = set()
 _submitting_job_ids: set[int] = set()
 _refilling_job_ids: set[int] = set()
-_opening_orders: set[str] = set()
+_opening_orders: dict[str, int | None] = {}
 _prompt_worker: Future[Any] | None = None
+_early_links = OrderedDict()  # bounded, recent buyer URLs; never persisted
+_cutover_at = None
+_schema_for = None
+_schema_lock = asyncio.Lock()
 
 
 def _markup(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -117,6 +125,17 @@ def _spawn(awaitable: Any) -> Future[Any]:
 
 
 async def _ensure_schema() -> None:
+    global _schema_for
+    scope = (_db(), _telegram_id())
+    if _schema_for == scope:
+        return
+    async with _schema_lock:
+        if _schema_for != scope:
+            await _migrate_schema()
+            _schema_for = scope
+
+
+async def _migrate_schema() -> None:
     await _db().execute(
         """
         CREATE TABLE IF NOT EXISTS autosmm_settings (
@@ -155,6 +174,7 @@ async def _ensure_schema() -> None:
 
         ALTER TABLE autosmm_publications ADD COLUMN IF NOT EXISTS accepted BOOLEAN NOT NULL DEFAULT FALSE;
         ALTER TABLE autosmm_publications ADD COLUMN IF NOT EXISTS offer_hint BIGINT;
+        ALTER TABLE autosmm_publications ADD COLUMN IF NOT EXISTS seller_id BIGINT;
 
         CREATE TABLE IF NOT EXISTS autosmm_jobs (
             id BIGSERIAL PRIMARY KEY,
@@ -200,6 +220,8 @@ async def _ensure_schema() -> None:
             ADD COLUMN IF NOT EXISTS min_units INTEGER,
             ADD COLUMN IF NOT EXISTS max_units INTEGER,
             ADD COLUMN IF NOT EXISTS marker TEXT,
+            ADD COLUMN IF NOT EXISTS seller_id BIGINT,
+            ADD COLUMN IF NOT EXISTS node_id BIGINT,
             ADD COLUMN IF NOT EXISTS refill_enabled BOOLEAN NOT NULL DEFAULT FALSE;
         ALTER TABLE autosmm_jobs
             ADD COLUMN IF NOT EXISTS refill_enabled BOOLEAN NOT NULL DEFAULT FALSE;
@@ -210,7 +232,13 @@ async def _ensure_schema() -> None:
             ADD COLUMN IF NOT EXISTS seller_id BIGINT,
             ADD COLUMN IF NOT EXISTS prompt_state TEXT,
             ADD COLUMN IF NOT EXISTS prompt_attempts INTEGER NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS prompt_next_at TIMESTAMPTZ;
+            ADD COLUMN IF NOT EXISTS prompt_next_at TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS link_revision BIGINT NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS cutover_paid_at TIMESTAMPTZ;
+
+        CREATE INDEX IF NOT EXISTS autosmm_active_prompt_idx
+            ON autosmm_jobs (telegram_id, seller_id, prompt_next_at)
+            WHERE cutover_paid_at IS NOT NULL AND prompt_state IN ('pending','confirmation_pending');
         """
     )
     await _db().execute(
@@ -221,6 +249,15 @@ async def _ensure_schema() -> None:
         """,
         _telegram_id(),
     )
+
+
+async def _cutover():
+    global _cutover_at
+    if _cutover_at is None:
+        row = await _db().fetchrow(identities.START_SQL)
+        if row:
+            _cutover_at = identities.trusted_time(row["starts_at"])
+    return _cutover_at
 
 
 async def _settings() -> Any:
@@ -284,12 +321,13 @@ async def _upsert_rule(
     await _db().execute(
         """
         INSERT INTO autosmm_lot_rules
-            (telegram_id, lot_id, lot_title, service_id, quantity_per_unit)
-        VALUES ($1, $2, $3, $4, $5)
+            (telegram_id, lot_id, lot_title, service_id, quantity_per_unit, seller_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (telegram_id, lot_id) DO UPDATE
             SET lot_title=EXCLUDED.lot_title,
                 service_id=EXCLUDED.service_id,
                 quantity_per_unit=EXCLUDED.quantity_per_unit,
+                seller_id=EXCLUDED.seller_id,
                 enabled=TRUE,
                 updated_at=NOW()
         """,
@@ -298,6 +336,7 @@ async def _upsert_rule(
         lot_title,
         service_id,
         quantity_per_unit,
+        identities.positive_int(getattr(_cardinal.account,"id",None)),
     )
 
 
@@ -378,6 +417,8 @@ def _validate_target_url(value: str) -> str:
     value = value.strip()
     if len(value) > 2048:
         raise ValueError("ссылка слишком длинная")
+    if any(c.isspace() or ord(c)<32 or ord(c)==127 for c in value):
+        raise ValueError("отправьте только одну ссылку, без пробелов и переносов")
     parsed = urlsplit(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("отправьте полную ссылку, начинающуюся с http:// или https://")
@@ -463,15 +504,18 @@ def _show_settings(chat_id: int) -> None:
                 if job["refill_status"]
                 else ""
             )
-            prompt = {
+            historical = not job.get("cutover_paid_at")
+            prompt = "" if historical else {
                 "pending": "; запрос ссылки в очереди",
                 "attempting": "; бот отправляет запрос ссылки",
                 "rejected": "; FunPay отклонил запрос ссылки",
                 "unknown": "; отправка запроса ссылки не подтверждена",
+                "confirmation_pending": "; подтверждение ссылки в очереди",
+                "confirmation_attempting": "; бот отправляет подтверждение ссылки",
             }.get(job.get("prompt_state"), "")
             lines.append(
                 f"• <code>#{html.escape(str(job['order_id']))}</code> — "
-                f"{html.escape(_status_label(str(job['status'])))}; "
+                f"{'архив, не запускается' if historical else html.escape(_status_label(str(job['status'])))}; "
                 f"{job['total_quantity']} шт.; "
                 f"SMM {html.escape(str(job['smm_status'] or '—'))}{refill}{prompt}"
             )
@@ -793,15 +837,16 @@ def _titles(rule):
 async def _insert_job(order: dict[str, Any], rule: Any, total: int, failure: str | None) -> Any | None:
     units = order["amount"]
     return await _db().fetchrow(
-        """
+        f"""
         INSERT INTO autosmm_jobs
             (telegram_id, order_id, chat_id, chat_name, buyer_id, rule_id,
              lot_title, service_id, quantity_per_unit, purchased_units,
-             total_quantity, refill_enabled, seller_id, status, error_text, prompt_state, prompt_next_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+             total_quantity, refill_enabled, seller_id, status, error_text, prompt_state, prompt_next_at, cutover_paid_at)
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                 CASE WHEN $14::TEXT IS NULL THEN 'awaiting_link' ELSE 'failed' END, $14,
                 CASE WHEN $14::TEXT IS NULL THEN 'pending' ELSE 'rejected' END,
-                CASE WHEN $14::TEXT IS NULL THEN NOW() END)
+                CASE WHEN $14::TEXT IS NULL THEN NOW() END, $15
+         WHERE $15::TIMESTAMPTZ > ({identities.START_SQL})
         ON CONFLICT (telegram_id, order_id) DO NOTHING
         RETURNING *
         """,
@@ -819,14 +864,16 @@ async def _insert_job(order: dict[str, Any], rule: Any, total: int, failure: str
         bool(rule["refill_enabled"]),
         order["seller_id"],
         failure,
+        order["proven_at"],
     )
 
 
 async def _job(job_id: int) -> Any | None:
     return await _db().fetchrow(
-        "SELECT * FROM autosmm_jobs WHERE telegram_id=$1 AND id=$2",
+        f"SELECT * FROM autosmm_jobs WHERE telegram_id=$1 AND id=$2 AND seller_id=$3 AND {identities.LIVE_SQL}",
         _telegram_id(),
         job_id,
+        _cardinal.account.id,
     )
 
 
@@ -853,10 +900,12 @@ async def _update_job(job_id: int, **values: Any) -> None:
         UPDATE autosmm_jobs
            SET {assignments}, updated_at=NOW()
          WHERE telegram_id=$1 AND id=$2
+           AND seller_id=${len(values)+3} AND {identities.LIVE_SQL}
         """,
         _telegram_id(),
         job_id,
         *values.values(),
+        _cardinal.account.id,
     )
 
 
@@ -868,6 +917,8 @@ async def _funpay_send(job: Any, text: str) -> None:
         int(job["chat_id"]) if str(job["chat_id"]).isdigit() else job["chat_id"],
         text,
         job["chat_name"],
+        allow_replay=False,
+        add_to_ignore_list=False,
     )
 
 
@@ -899,11 +950,11 @@ async def _active_buyer_job(
     if not identities.chat_node(chat_id) or not buyer_id:
         return None
     job = await _db().fetchrow(
-        """
+        f"""
         SELECT *, COUNT(*) OVER () AS active_count, array_agg(order_id) OVER () AS active_orders
          FROM autosmm_jobs
          WHERE telegram_id=$1
-           AND buyer_id=$3 AND (seller_id IS NULL OR seller_id=$4)
+           AND buyer_id=$3 AND seller_id=$4 AND {identities.LIVE_SQL}
            AND (chat_id=$2 OR chat_id=$5)
            AND ($6::TEXT IS NULL OR order_id=$6)
            AND status IN ('awaiting_link', 'link_confirmation')
@@ -932,10 +983,10 @@ async def _active_refill_job(
     if not identities.chat_node(chat_id) or not buyer_id:
         return None
     job = await _db().fetchrow(
-        """
+        f"""
         SELECT * FROM autosmm_jobs
          WHERE telegram_id=$1
-           AND buyer_id=$3 AND (seller_id IS NULL OR seller_id=$4)
+           AND buyer_id=$3 AND seller_id=$4 AND {identities.LIVE_SQL}
            AND (chat_id=$2 OR chat_id=$5)
            AND status='completed'
            AND refill_enabled=TRUE
@@ -1039,13 +1090,14 @@ async def _request_refill(job_id: int) -> None:
         _refilling_job_ids.discard(job_id)
 
 
-async def _submit_job(job_id: int) -> None:
+async def _submit_job(job_id: int, link_revision: int | None = None) -> None:
     if job_id in _submitting_job_ids:
         return
     _submitting_job_ids.add(job_id)
     try:
         job = await _job(job_id)
-        if not job or job["status"] != "link_confirmation" or not job["target_url"]:
+        if (not job or job["status"] != "link_confirmation" or not job["target_url"]
+                or (link_revision is not None and link_revision != job["link_revision"])):
             return
         seller = identities.positive_int(_cardinal.account.id)
         if job.get("seller_id") not in (None, seller):
@@ -1063,12 +1115,13 @@ async def _submit_job(job_id: int) -> None:
             await _buyer_notice(job,"Автоматический запуск временно недоступен. Продавец проверит заказ.")
             return
         job = await _db().fetchrow(
-            """
+            f"""
             UPDATE autosmm_jobs SET status='submitting', seller_id=$4, updated_at=NOW()
              WHERE telegram_id=$1 AND id=$2 AND status='link_confirmation' AND target_url=$3
-               AND (seller_id IS NULL OR seller_id=$4) AND smm_order_id IS NULL
+               AND seller_id=$4 AND link_revision=$5
+               AND smm_order_id IS NULL AND {identities.LIVE_SQL}
              RETURNING *
-            """, _telegram_id(), job_id, job["target_url"], seller,
+            """, _telegram_id(), job_id, job["target_url"], seller, job["link_revision"],
         )
         if not job:
             return
@@ -1082,20 +1135,20 @@ async def _submit_job(job_id: int) -> None:
                 raise RuntimeError("SMM API не вернул ID заказа")
             # Retain the provider ID even if the purchase was refunded while
             # the request was in flight. Never revive a cancelled job.
-            submitted = await _db().fetchrow("""
+            submitted = await _db().fetchrow(f"""
                 UPDATE autosmm_jobs SET smm_order_id=$3, smm_status='Pending', updated_at=NOW(),
                        status=CASE WHEN status='submitting' THEN 'submitted' ELSE status END
-                 WHERE telegram_id=$1 AND id=$2 AND smm_order_id IS NULL
+                 WHERE telegram_id=$1 AND id=$2 AND smm_order_id IS NULL AND {identities.LIVE_SQL}
                  RETURNING *
             """, _telegram_id(), job_id, str(smm_order_id))
         except Exception as exc:
             logger.warning("AutoSmm: результат создания #%s не подтверждён (%s)",
                            job["order_id"], type(exc).__name__)
             try:
-                await _db().execute("""
+                await _db().execute(f"""
                     UPDATE autosmm_jobs SET status='submission_unknown', updated_at=NOW(),
                            error_text='Проверьте панель перед повтором'
-                     WHERE telegram_id=$1 AND id=$2 AND status='submitting'
+                     WHERE telegram_id=$1 AND id=$2 AND status='submitting' AND {identities.LIVE_SQL}
                 """, _telegram_id(), job_id)
             finally:
                 await _owner_notice(
@@ -1209,26 +1262,36 @@ async def _process_new_order(order: dict[str, Any]) -> None:
     order_id = order["id"]
     if order_id in _opening_orders or not identities.ORDER.fullmatch(order_id):
         return
-    _opening_orders.add(order_id)
+    _opening_orders[order_id] = order.get("buyer_id")
     try:
         await _open_order(order)
     finally:
-        _opening_orders.discard(order_id)
+        _opening_orders.pop(order_id,None)
 
 
-async def _order_details(order_id, attempt_delays=(0, 1, 3)):
+async def _order_details(order_id, attempt_delays=(0, 1, 3, 7), *, fresh_event=None):
     # Read-only: FunPay's trade shortcut may omit the listing ID, omit the
     # localized title, or contain extra fields and the quantity around it.
     # Retry that read, never the provider add call.
+    last_details = None
     for delay in attempt_delays:
         if delay:
             await asyncio.sleep(delay)
         try:
-            return await asyncio.to_thread(_cardinal.account.get_order, order_id,
-                                           include_review=False)
+            details = await asyncio.to_thread(_cardinal.account.get_order, order_id, include_review=False)
+            if (fresh_event and identities.status(details) == "UNPAID"
+                    and str(getattr(details, "id", None)) == order_id
+                    and identities.positive_int(getattr(details,"seller_id",None)) == fresh_event["seller_id"]
+                    and identities.positive_int(getattr(details,"buyer_id",None)) == fresh_event["buyer_id"]
+                    and identities.cutoff_proof(fresh_event,details,await _cutover())):
+                # The transaction list can show a fresh payment before its
+                # card catches up. Retry this read only.
+                last_details = details
+                continue
+            return details
         except Exception as exc:
             logger.warning("AutoSmm: не получили данные заказа %s (%s)", order_id, type(exc).__name__)
-    return None
+    return last_details
 
 
 def _matched_order_rule(order, full, rules):
@@ -1239,51 +1302,86 @@ def _matched_order_rule(order, full, rules):
     if direct or glimpsed:
         exact = [r for r in rules if str(r["lot_id"]) == (direct or glimpsed)]
         return exact[0] if len(exact) == 1 and exact[0]["enabled"] else None
-    summary = getattr(full, "short_description", None)
-    if not summary:
+    category = identities.positive_int(getattr(getattr(full,"subcategory",None),"id",None))
+    rules = [r for r in rules if not (category and r.get("node_id") and r["node_id"] != category)]
+    localized = [getattr(full,"short_description",None)]
+    if callable(getattr(full,"get_field_value",None)):
+        localized.extend(full.get_field_value("summary",locale) for locale in ("ru","en","uk"))
+    summaries = {x for x in localized if isinstance(x,str) and x.strip()}
+    if not summaries:
         return None
-    marker = identities.MARK.search(identities.normalized(summary))
-    if marker:
-        exact = [r for r in rules if r.get("marker") == marker[0]]
+    markers = {m[0] for t in summaries if (m := identities.MARK.search(identities.normalized(t)))}
+    if markers:
+        exact = [r for r in rules if r.get("marker") in markers]
     else:
-        key = identities.title_key(summary)
-        exact = [r for r in rules if key in {identities.title_key(t) for t in _titles(r)}]
+        keys = {identities.title_key(t) for t in summaries}
+        exact = [r for r in rules if keys & {identities.title_key(t) for t in _titles(r)}]
     return exact[0] if len(exact) == 1 and exact[0]["enabled"] else None
 
 
 async def _open_order(order):
-    rules = await _rules()
-    if not order.get("buyer_id") or not any(rule["enabled"] for rule in rules):
+    gate = await _cutover()
+    seller = identities.positive_int(_cardinal.account.id)
+    if (not seller or order.get("seller_hint", seller) != seller
+            or not identities.cutoff_proof(order,None,gate)):
+        return
+    rules = [r for r in await _rules() if r.get("seller_id") in (None,seller)]
+    if not order.get("buyer_id"):
+        return
+    if not any(rule["enabled"] for rule in rules) and not await _db().fetchrow("""
+        SELECT 1 FROM autosmm_publications WHERE telegram_id=$1
+          AND (seller_id=$2 OR seller_id IS NULL) AND accepted LIMIT 1
+    """,_telegram_id(),seller):
         return
     if await _db().fetchrow(
         "SELECT id FROM autosmm_jobs WHERE telegram_id=$1 AND order_id=$2",
         _telegram_id(), order["id"],
     ):
         return
-    seller = identities.positive_int(_cardinal.account.id)
     hinted = next((r for r in rules if str(r["lot_id"]) == order.get("lot_id")), None)
-    if order.get("lot_id") and (not hinted or not hinted["enabled"]):
+    if hinted and not hinted["enabled"]:
         return
     probable = hinted or _match_rule(order.get("description", ""), rules)
-    full = await _order_details(order["id"])
+    full = await _order_details(order["id"],fresh_event={**order,"seller_id":seller})
     if not full:
         if probable:
             await _owner_notice(f"⚠️ AutoSmm не смог проверить покупку <code>#{order['id']}</code> на FunPay. Обработайте заказ вручную.")
         return
     chat_id = identities.verified_paid(full, order, seller)
-    if not chat_id:
+    proven_at = identities.cutoff_proof(order, full, gate)
+    if not chat_id or not proven_at:
+        return
+    if (observed := identities.chat_node(order.get("chat_id"))) and observed != chat_id:
+        pair = "users-{}-{}".format(*sorted((seller,order["buyer_id"])))
+        if pair not in (observed,chat_id):
+            return
+    order_id, ambiguous = identities.offer_identity(full)
+    external_lot_id = order_id or order.get("lot_id")
+    if ambiguous or order.get("lot_ambiguous") or (order_id and order.get("lot_id") and order_id!=order["lot_id"]):
         return
     rule = _matched_order_rule(order, full, rules)
+    if not rule and external_lot_id and not hinted:
+        # A paid order can arrive just after an AI-created lot accepted
+        # publication, before profile reconciliation has made its binding.
+        await _recover_published_binding(seller, external_lot_id, full)
+        # The bulk publisher itself may have completed while we were
+        # loading the paid order. Its pending record would already be gone.
+        rules = [r for r in await _rules() if r.get("seller_id") in (None,seller)]
+        rule = _matched_order_rule(order, full, rules)
     if not rule:
         if probable:
             await _owner_notice(f"⚠️ AutoSmm не смог однозначно определить лот для <code>#{order['id']}</code>. Заказ не передан панели.")
         return
+    if not external_lot_id:
+        if not await _owned_binding(rule, full):
+            await _owner_notice(f"⚠️ AutoSmm: не подтверждён лот активного магазина для <code>#{order['id']}</code>.")
+            return
     raw_amount = getattr(full, "amount", None)
     units = identities.positive_int(raw_amount if raw_amount is not None else order.get("amount"))
     if not units:
         await _owner_notice(f"⚠️ AutoSmm: FunPay не вернул целое количество для <code>#{order['id']}</code>. Заказ не передан панели.")
         return
-    order = {**order, "chat_id": chat_id, "seller_id": seller, "amount": units}
+    order = {**order, "chat_id": chat_id, "seller_id": seller, "amount": units, "proven_at":proven_at}
     settings = await _settings()
     try:
         total = _calculate_total_quantity(int(rule["quantity_per_unit"]), units)
@@ -1305,43 +1403,65 @@ async def _open_order(order):
         await _owner_notice(f"⚠️ AutoSmm: заказ <code>#{order['id']}</code> требует ручной обработки. {error}.")
         await _buyer_notice(job, buyer_message)
         return
-    await _send_opening_prompt(int(job["id"]))
+    if not await _consume_early_link(job):
+        await _send_opening_prompt(int(job["id"]))
 
 
 async def _send_opening_prompt(job_id):
+    await _dispatch_prompt(job_id, confirm=False)
+
+
+async def _send_link_confirmation(job_id):
+    await _dispatch_prompt(job_id, confirm=True)
+
+
+async def _dispatch_prompt(job_id, *, confirm):
+    status = "link_confirmation" if confirm else "awaiting_link"
+    pending = "confirmation_pending" if confirm else "pending"
+    attempting = "confirmation_attempting" if confirm else "attempting"
     job = await _db().fetchrow(
-        """
-        UPDATE autosmm_jobs SET prompt_state='attempting', prompt_attempts=prompt_attempts+1,
+        f"""
+        UPDATE autosmm_jobs SET prompt_state=$4, prompt_attempts=prompt_attempts+1,
                                 updated_at=NOW()
-         WHERE telegram_id=$1 AND id=$2 AND seller_id=$3 AND status='awaiting_link'
-           AND prompt_state='pending' AND prompt_next_at<=NOW()
+         WHERE telegram_id=$1 AND id=$2 AND seller_id=$3 AND status=$5
+           AND prompt_state=$6 AND prompt_next_at<=NOW()
+           AND {identities.LIVE_SQL}
          RETURNING *
-        """, _telegram_id(), job_id, _cardinal.account.id,
+        """, _telegram_id(), job_id, _cardinal.account.id, attempting,status,pending,
     )
     if not job:
         return
+    order_id = job["order_id"]
+    if confirm:
+        message = (f"Ссылка для заказа #{order_id}:\n{job['target_url']}\n\n"
+                   f"Всё верно? Отправьте #да {order_id} для запуска или #изменить {order_id}, чтобы изменить ссылку.")
+    else:
+        message = (f"Заказ #{order_id} принят. Отправьте ссылку для выполнения одним сообщением.\n\n"
+                   f"Количество: {job['total_quantity']} ({job['quantity_per_unit']} × {job['purchased_units']}).")
     try:
-        await _funpay_send(
-            job,
-            f"Заказ #{job['order_id']} принят. Отправьте ссылку для выполнения одним сообщением.\n\n"
-            f"Количество: {job['total_quantity']} ({job['quantity_per_unit']} × {job['purchased_units']}).",
-        )
+        await _funpay_send(job,message)
     except Exception as exc:
         # A known flood response explicitly rejected the write. A timeout,
         # broken connection, or unspecified response might follow delivery.
         rejected = isinstance(exc, MessageNotDeliveredError) and bool(exc.error_message)
-        if rejected and job["prompt_attempts"] < 3 and _is_flood_rejection(exc.error_message):
-            await _db().execute("""
-                UPDATE autosmm_jobs SET prompt_state='pending',
-                       prompt_next_at=NOW()+($3::int * INTERVAL '1 second')
-                 WHERE telegram_id=$1 AND id=$2 AND status='awaiting_link'
-                   AND prompt_state='attempting'
-            """, _telegram_id(), job_id, 30 * job["prompt_attempts"])
-            return
-        await _update_job(job_id, prompt_state="rejected" if rejected else "unknown")
-        await _owner_notice(f"⚠️ AutoSmm: не подтверждён запрос ссылки по <code>#{job['order_id']}</code>. Проверьте чат покупателя.")
+        wait = 30 * job["prompt_attempts"] if (
+            rejected and job["prompt_attempts"]<3 and _is_flood_rejection(exc.error_message)) else None
+        outcome = pending if wait else "rejected" if rejected else "unknown"
     else:
-        await _update_job(job_id, prompt_state="sent")
+        wait, outcome = None, "confirmation_sent" if confirm else "sent"
+    # A reply can arrive while the opening prompt is travelling. Do not
+    # overwrite an already queued confirmation or a corrected target URL.
+    written = await _db().fetchrow(f"""
+        UPDATE autosmm_jobs SET prompt_state=$3,
+             prompt_next_at=CASE WHEN $4::int IS NOT NULL THEN NOW()+($4::int * INTERVAL '1 second') END,
+             updated_at=NOW()
+         WHERE telegram_id=$1 AND id=$2 AND status=$5 AND prompt_state=$6
+           AND link_revision=$7 AND prompt_attempts=$8 AND {identities.LIVE_SQL}
+         RETURNING id
+    """,_telegram_id(),job_id,outcome,wait,status,attempting,job["link_revision"],job["prompt_attempts"])
+    if written and outcome in {"rejected","unknown"}:
+        label = "подтверждение ссылки" if confirm else "запрос ссылки"
+        await _owner_notice(f"⚠️ AutoSmm: не удалось подтвердить, что отправлено {label} по <code>#{order_id}</code>. Проверьте чат покупателя.")
 
 
 def _is_flood_rejection(message):
@@ -1358,34 +1478,52 @@ async def _prompt_loop():
     while True:
         try:
             if _cardinal.plugin_manager.is_enabled(_telegram_id(), UUID):
-                await _quarantine_interrupted()
-                rows = await _db().fetch("""
-                    SELECT id, order_id, buyer_id FROM autosmm_jobs WHERE telegram_id=$1 AND seller_id=$2
-                     AND status='awaiting_link' AND prompt_state='pending' AND prompt_next_at<=NOW()
-                     ORDER BY prompt_next_at LIMIT 10
-                """, _telegram_id(), _cardinal.account.id)
-                for row in rows:
-                    full = await _order_details(row["order_id"], attempt_delays=(0,))
-                    if full is None:
-                        await _db().execute("""
-                            UPDATE autosmm_jobs SET prompt_next_at=NOW()+INTERVAL '1 minute'
-                             WHERE telegram_id=$1 AND id=$2 AND prompt_state='pending'
-                        """, _telegram_id(), row["id"])
-                    elif identities.verified_paid(full, {"id":row["order_id"], "buyer_id":row["buyer_id"]},
-                                                   _cardinal.account.id):
-                        await _send_opening_prompt(row["id"])
-                    else:
-                        await _db().execute("""
-                            UPDATE autosmm_jobs SET prompt_state='rejected'
-                             WHERE telegram_id=$1 AND id=$2 AND prompt_state='pending'
-                        """, _telegram_id(), row["id"])
+                await _drain_prompt_queue()
         except Exception as exc:
             logger.warning("AutoSmm: очередь сообщений временно недоступна (%s)", type(exc).__name__)
         await asyncio.sleep(10)
 
 
+async def _drain_prompt_queue():
+    await _quarantine_interrupted()
+    rows = await _db().fetch(f"""
+        SELECT id, order_id, buyer_id, prompt_state FROM autosmm_jobs
+         WHERE telegram_id=$1 AND seller_id=$2 AND {identities.LIVE_SQL}
+           AND prompt_state IN ('pending','confirmation_pending')
+           AND ((status='awaiting_link' AND prompt_state='pending')
+                OR (status='link_confirmation' AND prompt_state='confirmation_pending'))
+           AND prompt_next_at<=NOW()
+         ORDER BY prompt_next_at LIMIT 10
+    """, _telegram_id(), _cardinal.account.id)
+    for row in rows:
+        full = await _order_details(row["order_id"], attempt_delays=(0,))
+        if full is None:
+            await _db().execute(f"""
+                UPDATE autosmm_jobs SET prompt_next_at=NOW()+INTERVAL '1 minute'
+                 WHERE telegram_id=$1 AND id=$2 AND prompt_state=$3 AND {identities.LIVE_SQL}
+            """, _telegram_id(), row["id"], row["prompt_state"])
+        elif identities.verified_paid(full, {"id":row["order_id"],"buyer_id":row["buyer_id"]},
+                                      _cardinal.account.id):
+            if row["prompt_state"]=="pending":
+                await _send_opening_prompt(row["id"])
+            else:
+                await _send_link_confirmation(row["id"])
+        else:
+            await _db().execute(f"""
+                UPDATE autosmm_jobs SET prompt_state='rejected'
+                 WHERE telegram_id=$1 AND id=$2 AND prompt_state=$3 AND {identities.LIVE_SQL}
+            """, _telegram_id(), row["id"], row["prompt_state"])
+
+
 async def _process_funpay_message(message: dict[str, Any]) -> None:
     text = str(message.get("text") or "").strip()
+    if "seller_hint" in message and message["seller_hint"] != getattr(_cardinal.account,"id",None):
+        return
+    stamp = identities.trusted_time(message.get("sent_at"))
+    if stamp:
+        gate = await _cutover()
+        if not gate or stamp <= gate:
+            return
     lowered = text.casefold()
     if lowered == "#рефилл":
         refill_job = await _active_refill_job(
@@ -1394,7 +1532,8 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
             message.get("chat_name"),
             message.get("order_chat_id"),
         )
-        if refill_job:
+        if (refill_job and not (stamp and (purchase := identities.trusted_time(refill_job.get("cutover_paid_at")))
+                               and stamp < purchase)):
             await _request_refill(int(refill_job["id"]))
         return
     args = (message["chat_id"], message.get("buyer_id"),
@@ -1412,6 +1551,11 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
         ident = None
         job = await _active_buyer_job(*args)
     if not job:
+        if not command or lowered=="#ссылка":
+            await _remember_early_link(message,text,ident)
+        return
+    if stamp and (purchase := identities.trusted_time(job.get("cutover_paid_at"))) and stamp < purchase:
+        # A buyer message predating this purchase belongs to some other context.
         return
     if job.get("active_count", 1) > 1:
         if lowered not in {"#да","#изменить"} and not text.startswith(("http://","https://")):
@@ -1433,7 +1577,7 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
         if job.get("seller_id") is not None and not ident:
             await _buyer_notice(job,f"Для запуска подтвердите конкретный заказ: #да {job['order_id']}")
             return
-        await _submit_job(int(job["id"]))
+        await _submit_job(int(job["id"]), job.get("link_revision"))
         return
     if job["status"] not in {"awaiting_link", "link_confirmation"}:
         return
@@ -1447,31 +1591,88 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
         return
     if not await _set_buyer_link(job, "link_confirmation", target_url):
         return
-    suffix = " " + str(job["order_id"]) if job.get("seller_id") else ""
-    await _funpay_send(
-        job,
-        f"Вы указали ссылку:\n{target_url}\n\n"
-        f"Всё верно? Отправьте #да{suffix} для запуска или #изменить{suffix}, чтобы указать другую ссылку.",
-    )
+    await _send_link_confirmation(int(job["id"]))
 
 
 async def _set_buyer_link(job, status, target_url):
-    return await _db().fetchrow("""
-        UPDATE autosmm_jobs SET status=$3,target_url=$4,updated_at=NOW()
+    return await _db().fetchrow(f"""
+        UPDATE autosmm_jobs SET status=$3,target_url=$4,updated_at=NOW(),link_revision=link_revision+1,
+               prompt_state=CASE WHEN $3='link_confirmation' THEN 'confirmation_pending' ELSE 'sent' END,
+               prompt_attempts=0,
+               prompt_next_at=CASE WHEN $3='link_confirmation' THEN NOW() END
          WHERE telegram_id=$1 AND id=$2 AND status=$5
            AND target_url IS NOT DISTINCT FROM $6
+           AND link_revision=$7
+           AND ($3<>status OR $4 IS DISTINCT FROM target_url)
            AND status IN ('awaiting_link','link_confirmation')
+           AND {identities.LIVE_SQL}
          RETURNING id
-    """, _telegram_id(), job["id"], status, target_url, job["status"], job.get("target_url"))
+    """, _telegram_id(), job["id"], status, target_url, job["status"], job.get("target_url"), job["link_revision"])
+
+
+async def _remember_early_link(message,text,order_uid):
+    stamp = identities.trusted_time(message.get("sent_at"))
+    buyer = identities.positive_int(message.get("buyer_id"))
+    node = identities.chat_node(message.get("chat_id"))
+    if (not stamp or not buyer or not node or not text.startswith(("http://","https://"))):
+        return
+    gate = await _cutover()
+    now = datetime.now(timezone.utc)
+    if not gate or stamp <= gate or not -15 <= (now-stamp).total_seconds() <= 150:
+        return
+    # Do not buffer reappearing historical links or persist a nonmatching URL.
+    seller = identities.positive_int(getattr(_cardinal.account,"id",None))
+    if not seller or message.get("seller_hint",seller)!=seller:
+        return
+    try:
+        url = _validate_target_url(text)
+    except ValueError:
+        return
+    tick = time.monotonic()
+    while _early_links and next(iter(_early_links.values()))[0] < tick-150:
+        _early_links.popitem(last=False)
+    key=(seller,buyer,node,message.get("message_id") or url,order_uid)
+    _early_links[key]=(tick,stamp,url)
+    _early_links.move_to_end(key)
+    while len(_early_links)>64:
+        _early_links.popitem(last=False)
+
+
+async def _consume_early_link(job):
+    seller,buyer = job["seller_id"],job["buyer_id"]
+    canonical = "users-{}-{}".format(*sorted((seller,buyer)))
+    proved_at = identities.trusted_time(job["cutover_paid_at"])
+    eligible = [(key,url) for key,(tick,stamp,url) in _early_links.items()
+                if key[:2]==(seller,buyer) and tick>=time.monotonic()-150 and proved_at and stamp>=proved_at
+                and (key[2]==job["chat_id"] or job["chat_id"]==canonical)
+                and (key[4] is None or key[4]==job["order_id"])]
+    exact = [(key,url) for key,url in eligible if key[4]==job["order_id"]]
+    if not exact and any(uid!=job["order_id"] and peer==buyer for uid,peer in _opening_orders.items()):
+        # A plain early URL cannot choose between two new purchases whose
+        # independent verification is still in flight.
+        return False
+    candidates = exact or eligible
+    if len({x[1] for x in candidates})!=1:
+        return False
+    key,url = candidates[-1]
+    live = await _active_buyer_job(key[2],buyer,job.get("chat_name"),canonical,order_uid=key[4])
+    if not live or live["id"]!=job["id"] or live.get("active_count",1)!=1 or live["status"]!="awaiting_link":
+        return False
+    if not await _set_buyer_link(live,"link_confirmation",url):
+        return False
+    for candidate,_ in candidates:
+        _early_links.pop(candidate,None)
+    await _send_link_confirmation(int(job["id"]))
+    return True
 
 
 async def _resume_jobs() -> None:
     await _ensure_schema()
     await _quarantine_interrupted()
     rows = await _db().fetch(
-        """
+        f"""
         SELECT id FROM autosmm_jobs
-         WHERE telegram_id=$1 AND status='submitted' AND (seller_id IS NULL OR seller_id=$2)
+         WHERE telegram_id=$1 AND status='submitted' AND seller_id=$2 AND {identities.LIVE_SQL}
          ORDER BY created_at
         """,
         _telegram_id(),
@@ -1484,12 +1685,13 @@ async def _resume_jobs() -> None:
 async def _quarantine_interrupted():
     # A previous process may have reached FunPay or the provider before
     # dying. Do not replay ambiguous writes, including across restart.
-    rows = await _db().fetch("""
+    rows = await _db().fetch(f"""
         UPDATE autosmm_jobs
-           SET prompt_state=CASE WHEN prompt_state='attempting' THEN 'unknown' ELSE prompt_state END,
+           SET prompt_state=CASE WHEN prompt_state IN ('attempting','confirmation_attempting') THEN 'unknown' ELSE prompt_state END,
                status=CASE WHEN status='submitting' THEN 'submission_unknown' ELSE status END
          WHERE telegram_id=$1 AND seller_id=$2
-           AND (prompt_state='attempting' OR status='submitting')
+           AND (prompt_state IN ('attempting','confirmation_attempting') OR status='submitting')
+           AND {identities.LIVE_SQL}
            AND updated_at < NOW()-INTERVAL '5 minutes'
         RETURNING order_id
     """, _telegram_id(), _cardinal.account.id)
@@ -1504,10 +1706,10 @@ async def _process_order_status(order_id: str, status: str) -> None:
     if status not in {"REFUNDED", "UNPAID"}:
         return
     job = await _db().fetchrow(
-        """
+        f"""
         SELECT * FROM autosmm_jobs
          WHERE telegram_id=$1 AND order_id=$2
-           AND (seller_id IS NULL OR seller_id=$3)
+           AND seller_id=$3 AND {identities.LIVE_SQL}
            AND status NOT IN ('failed', 'canceled')
         """,
         _telegram_id(),
@@ -1551,6 +1753,9 @@ def new_order(cardinal: Any, event: Any) -> None:
     order = event.order
     if identities.status(order) != "PAID":
         return
+    happened = identities.sale_event_time(order)
+    if not happened:
+        return
     lot_id, ambiguous = identities.offer_identity(order)
     _spawn(
         _process_new_order(
@@ -1563,6 +1768,10 @@ def new_order(cardinal: Any, event: Any) -> None:
                 "amount": getattr(order, "amount", None),
                 "lot_id": lot_id,
                 "lot_ambiguous": ambiguous,
+                "event_at": happened,
+                "event_created_at": identities.trusted_time(getattr(order,"created_at",None)),
+                "trade_created_floor": identities.trusted_time(getattr(order,"date",None),naive_moscow=True),
+                "seller_hint": identities.positive_int(cardinal.account.id),
             }
         )
     )
@@ -1572,6 +1781,7 @@ def new_message(cardinal: Any, event: Any) -> None:
     message = event.message
     if getattr(message, "author_id", None) == 0:
         if purchase := identities.purchase_notice(message, cardinal.account.id):
+            purchase["seller_hint"] = identities.positive_int(cardinal.account.id)
             _spawn(_process_new_order(purchase))
         return
     if (
@@ -1582,20 +1792,26 @@ def new_message(cardinal: Any, event: Any) -> None:
         return
     buyer_id = identities.positive_int(getattr(message, "author_id", None))
     expected_user = identities.positive_int(getattr(message, "interlocutor_id", None))
-    if not buyer_id or (expected_user and expected_user != buyer_id):
+    seller = identities.positive_int(cardinal.account.id)
+    if not buyer_id or not seller or buyer_id == seller:
         return
-    order_chat_id = None
-    if buyer_id:
-        first_id, second_id = sorted((buyer_id, int(cardinal.account.id)))
-        order_chat_id = f"users-{first_id}-{second_id}"
+    order_chat_id = "users-{}-{}".format(*sorted((buyer_id,seller)))
+    node = identities.chat_node(getattr(message,"chat_id",None))
+    # Numeric nodes are private only when the authenticated Runner identified
+    # the interlocutor. A message in a public/silent node cannot reroute a job.
+    if not node or (node != order_chat_id and expected_user != buyer_id):
+        return
     _spawn(
         _process_funpay_message(
             {
-                "chat_id": str(message.chat_id),
+                "chat_id": node,
                 "chat_name": str(message.chat_name or ""),
                 "buyer_id": buyer_id,
                 "order_chat_id": order_chat_id,
                 "text": str(message.text or ""),
+                "sent_at": identities.message_event_time(getattr(message,"sent_at",None)),
+                "message_id": getattr(message,"id",None),
+                "seller_hint": seller,
             }
         )
     )
@@ -1612,6 +1828,7 @@ def order_status_changed(cardinal: Any, event: Any) -> None:
 def pre_stop(cardinal: Any) -> None:
     global _pending_input
     _pending_input = None
+    _early_links.clear()
     _stop_bulk.set()
     for future in list(_futures):
         future.cancel()
@@ -2551,7 +2768,7 @@ def _save_offer(payload):
         try:
             fields = LotFields(0, payload.copy())
             fields.price = Decimal(payload["price"])
-            return _cardinal.account.save_lot(fields)
+            return _cardinal.account.save_lot(fields,allow_replay=False)
         except LotSavingError as exc:
             detail = f"{exc.error_message} {exc.errors}"
             if attempt == 3 or not re.search(r"строк|строч|lines?|перенос", detail, re.I):
@@ -2570,11 +2787,12 @@ def _save_offer(payload):
 def _offer_hint(response):
     if not isinstance(response, dict):
         return None
-    for key in ("offer_id", "offerId", "offer"):
-        value = str(response.get(key, ""))
-        if re.fullmatch(r"[1-9]\d{0,17}", value):
-            return int(value)
-    return None
+    hints = offer_values(response,response.get("data"))
+    hints.update(v for k in ("offerId","offer") if (v := identities.offer_id(response.get(k))))
+    url = response.get("url")
+    if isinstance(url,str) and (v := identities.public_offer_url(url)):
+        hints.add(v)
+    return int(next(iter(hints))) if len(hints)==1 else None
 
 
 def _title_key(value):
@@ -2582,8 +2800,84 @@ def _title_key(value):
     return re.sub(r"[\s\ufe0e\ufeff\u200c\u200d]+", "", _normalize(html.unescape(value or "")))
 
 
+async def _owned_offer_fields(lot_id, node_id=None):
+    """The FunPay own-offer editor authorizes the current active seller."""
+    ident = identities.offer_id(lot_id)
+    if not ident:
+        return None
+    try:
+        fields = await asyncio.to_thread(_cardinal.account.get_lot_fields,int(ident))
+    except Exception as exc:
+        logger.info("AutoSmm: карточка привязанного лота недоступна (%s)",type(exc).__name__)
+        return None
+    raw = getattr(fields,"fields",None)
+    if (str(getattr(fields,"lot_id",None))!=ident
+            or not isinstance(raw,dict) or str(raw.get("offer_id"))!=ident
+            or (node_id and str(raw.get("node_id"))!=str(node_id))):
+        return None
+    return fields
+
+
+async def _owned_binding(rule, full):
+    node = rule.get("node_id") or getattr(getattr(full,"subcategory",None),"id",None)
+    fields = await _owned_offer_fields(rule["lot_id"],node)
+    if not fields:
+        return False
+    expected = {_title_key(t) for t in _titles(rule)} - {""}
+    actual = {_title_key(fields.title_ru),_title_key(fields.title_en)} - {""}
+    return bool(actual & expected)
+
+
+async def _recover_published_binding(seller,lot_id,full):
+    section = identities.positive_int(getattr(getattr(full,"subcategory",None),"id",None))
+    offer = int(lot_id)
+    records = await _db().fetch("""
+        SELECT * FROM autosmm_publications
+         WHERE telegram_id=$1 AND accepted AND (seller_id=$2 OR seller_id IS NULL)
+           AND (offer_hint=$3 OR (seller_id IS NULL AND offer_hint IS NULL AND node_id=$4))
+         ORDER BY (offer_hint IS NOT NULL) DESC, service_id LIMIT 33
+    """,_telegram_id(),seller,offer,section)
+    if not records or len(records)>32:
+        return False
+    exact = [r for r in records if r["offer_hint"]==offer]
+    if len(exact)>1:
+        return False
+    candidates = exact or records
+    node = section or candidates[0]["node_id"]
+    fields = await _owned_offer_fields(offer,node)
+    if not fields:
+        return False
+    actual = {_title_key(fields.title_ru),_title_key(fields.title_en)} - {""}
+    matches = [
+        r for r in candidates if r["node_id"]==node and actual
+        and actual <= {_title_key(t) for t in _titles(r)} and r["marker"].startswith("{")
+    ]
+    if len(matches)!=1:
+        return False
+    if not exact:
+        # Without the original offerSave ID, require a unique match in this
+        # shop's own section as well. A reused or duplicated title isn't
+        # enough to select a service for an unbound listing.
+        try:
+            inventory = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots,node,locale="ru")
+        except Exception as exc:
+            logger.info("AutoSmm: список для сверки старой публикации недоступен (%s)",type(exc).__name__)
+            return False
+        visible_ids = {str(lot.id) for lot in inventory if _title_key(lot.description) in actual}
+        if visible_ids != {str(offer)}:
+            return False
+    # Older releases could confirm a bulk POST without retaining its nested
+    # offer ID. Reconcile only the bought offer from this shop's editor.
+    # Don't republish the listing or recover any historical purchase.
+    listing = SimpleNamespace(id=offer,description=fields.title_ru or fields.title_en)
+    return await _bind_publication(matches[0],[listing])
+
+
 async def _bind_publication(record, lots, *, check_details=False, new_ids=()):
     marker = record["marker"]
+    seller = identities.positive_int(getattr(_cardinal.account,"id",None))
+    if record.get("seller_id") not in (None,seller):
+        return False
     if marker.startswith("{"):
         expected = {_title_key(t) for t in _titles(record)} - {""}
         hint = record.get("offer_hint")
@@ -2613,6 +2907,15 @@ async def _bind_publication(record, lots, *, check_details=False, new_ids=()):
                     actual = {_title_key(fields.title_ru), _title_key(fields.title_en)} - {""}
                     if actual and actual <= expected:
                         matches.append(lot)
+            if not matches and hint and record.get("accepted") and seller and record.get("seller_id")==seller:
+                # The inventory is eventually consistent. An accepted
+                # response plus the same ID/category in the own-offer editor
+                # is enough even before the listing is visible in that list.
+                fields = await _owned_offer_fields(hint,record["node_id"])
+                if fields:
+                    actual = {_title_key(fields.title_ru),_title_key(fields.title_en)} - {""}
+                    if actual and actual <= expected:
+                        matches.append(SimpleNamespace(id=hint,description=fields.title_ru or fields.title_en))
     else:
         matches = [lot for lot in lots if marker in (lot.description or "")]
     if len(matches) == 1:
@@ -2621,14 +2924,16 @@ async def _bind_publication(record, lots, *, check_details=False, new_ids=()):
             WITH added AS (
                 INSERT INTO autosmm_lot_rules
                     (telegram_id, lot_id, lot_title, service_id, quantity_per_unit,
-                     min_units, max_units, refill_enabled, marker)
-                SELECT telegram_id, $4, $5, service_id, 1, min_units, max_units, refill, marker
+                     min_units, max_units, refill_enabled, marker, seller_id, node_id)
+                SELECT telegram_id, $4, $5, service_id, 1, min_units, max_units, refill, marker, $6, node_id
                 FROM autosmm_publications WHERE telegram_id=$1 AND service_id=$2 AND marker=$3
+                    AND (seller_id IS NULL OR seller_id=$6)
                 ON CONFLICT DO NOTHING RETURNING telegram_id, service_id
             )
             DELETE FROM autosmm_publications p USING added a
             WHERE p.telegram_id=a.telegram_id AND p.service_id=a.service_id RETURNING p.marker
-        """, _telegram_id(), record["service_id"], record["marker"], str(lot.id), json.loads(marker)["ru"] if marker.startswith("{") else lot.description.strip())
+        """, _telegram_id(), record["service_id"], record["marker"], str(lot.id),
+             json.loads(marker)["ru"] if marker.startswith("{") else lot.description.strip(), seller)
         return bool(row)
     return False
 
@@ -2666,6 +2971,9 @@ async def _inventory(node, cache, lock, refresh=False):
 async def _publish_one(item, payload, pending, known, cache, lock, unresolved, accepted):
     from FunPayAPI.common.exceptions import LotSavingError
     uid, sid = _telegram_id(), item["service"]
+    seller = identities.positive_int(getattr(_cardinal.account,"id",None))
+    if pending and pending.get("seller_id") not in (None,seller):
+        return "пропуск"
     db = _db()
     before = None
     detail = "проверяю ранее отправленный лот, повторно не публикую"
@@ -2687,12 +2995,12 @@ async def _publish_one(item, payload, pending, known, cache, lock, unresolved, a
         marker = json.dumps(titles, ensure_ascii=False)
         pending = await db.fetchrow("""
             INSERT INTO autosmm_publications
-                (telegram_id, service_id, node_id, marker, min_units, max_units, refill)
-            SELECT $1::bigint, $2::bigint, $3::bigint, $4::text, $5::integer, $6::integer, $7::boolean
+                (telegram_id, service_id, node_id, marker, min_units, max_units, refill, seller_id)
+            SELECT $1::bigint, $2::bigint, $3::bigint, $4::text, $5::integer, $6::integer, $7::boolean, $8::bigint
             WHERE NOT EXISTS (SELECT 1 FROM autosmm_lot_rules WHERE telegram_id=$1 AND service_id=$2)
             ON CONFLICT DO NOTHING RETURNING *
         """, uid, sid, int(payload["node_id"]), marker, item["min"], int(payload["amount"]),
-            str(item.get("refill")).lower() in {"true", "1", "yes"})
+            str(item.get("refill")).lower() in {"true", "1", "yes"},seller)
         if not pending:
             return "пропуск"
         known.update(names)
@@ -2896,7 +3204,7 @@ BIND_TO_INIT_MESSAGE = []
 BIND_TO_MESSAGES_LIST_CHANGED = []
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = []
 BIND_TO_NEW_MESSAGE = [new_message]
-BIND_TO_INIT_ORDER = []
+BIND_TO_INIT_ORDER = [new_order]  # only independently proved purchases after cutover
 BIND_TO_NEW_ORDER = [new_order]
 BIND_TO_ORDERS_LIST_CHANGED = []
 BIND_TO_ORDER_STATUS_CHANGED = [order_status_changed]

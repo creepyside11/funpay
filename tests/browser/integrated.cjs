@@ -30,10 +30,13 @@ test("actual Mini App entry, signed inbox reply and installed plugin form work e
     args:["--no-sandbox","--disable-dev-shm-usage"],headless:true});
   t.after(()=>browser.close());
   const context=await browser.newContext({viewport:{width:360,height:740},isMobile:true,hasTouch:true,locale:"ru-RU"});
-  const page=await context.newPage(), denied=[], errors=[], status=[];
+  const page=await context.newPage(), denied=[], errors=[], status=[], styles=[];
   page.setDefaultTimeout(5000);
   page.on("pageerror",e=>errors.push(e.message));
-  page.on("response",r=>{if(r.url().includes("/miniapp/api/"))status.push(r.status());});
+  page.on("response",r=>{
+    if(r.url().includes("/miniapp/api/"))status.push(r.status());
+    if(r.url().includes("/miniapp/desk-layout.css"))styles.push([r.status(),r.headers()["content-type"]]);
+  });
   await context.route("**/*",route=>{
     const u=new URL(route.request().url());
     if(u.hostname==="telegram.org"&&u.pathname==="/js/telegram-web-app.js"){
@@ -46,6 +49,9 @@ test("actual Mini App entry, signed inbox reply and installed plugin form work e
   const response=await page.goto(url+"/miniapp/?inbox_account=9&inbox_shop=8&inbox_chat=91");
   assert.ok(response.headers()["content-security-policy"].includes("default-src 'self'"));
   await page.locator("#thread[open] .bubble").first().waitFor();
+  assert.equal(styles.length,1);
+  assert.equal(styles[0][0],200);
+  assert.match(styles[0][1],/^text\/css/);
   assert.match(await page.locator("#thread-name").innerText(),/Alice/);
   assert.match(await page.locator("#messages").innerText(),/<test>/);
   await page.locator("#reply").fill("Тестовый ответ");await page.locator("#reply-send").click();

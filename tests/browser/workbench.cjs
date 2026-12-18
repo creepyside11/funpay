@@ -65,6 +65,15 @@ async function surface(t, options = {}) {
 const row = (p,id) => p.locator('#chat-list [data-chat-id="' + id + '"]');
 const visible = async (p,selector) => p.locator(selector).waitFor({state:"visible"});
 const clickClose = async p => { await p.locator("#thread-close").click(); await p.locator("#thread").waitFor({state:"hidden"}); };
+const openDesk = (p,name) => p.locator("#"+name+"-filters-open").click();
+const closeDesk = (p,selector) => p.locator(selector).getByRole("button",{name:"Готово",exact:true}).click();
+const openLedger = async p => { await p.locator("#order-tools-open").click(); await p.locator("#team-ledger-open").click(); };
+async function capture(p,name) {
+  const dir=process.env.WORKBENCH_SCREENSHOTS;
+  if(!dir)return;
+  await fs.mkdir(dir,{recursive:true});
+  await p.screenshot({path:path.join(dir,name+".png"),animations:"disabled",timeout:5000});
+}
 const onePixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6EwgAAAAASUVORK5CYII=","base64");
 test("catalog keeps the active game and filters, discloses native dependent ranges, and opens an offer", async t=>{
   const {page:p,open,requests}=await surface(t,{signed:true,width:340,api(action, body){
@@ -97,7 +106,7 @@ test("catalog keeps the active game and filters, discloses native dependent rang
   await p.getByLabel("Режим",{exact:true}).selectOption("competitive");
   await p.getByRole("textbox",{name:"CS Rating: от"}).fill("120");
   await p.getByRole("textbox",{name:"Цена от",exact:true}).fill("95,75");
-  await p.getByLabel("Порядок",{exact:true}).selectOption("price_up");
+  await p.getByRole("form",{name:"Фильтры предложений"}).getByLabel("Порядок",{exact:true}).selectOption("price_up");
   await p.getByRole("checkbox",{name:"Продавцы онлайн"}).check();
   await p.getByRole("button",{name:"Показать предложения"}).click();
   await p.getByRole("button",{name:/Arcade account/}).click();
@@ -144,16 +153,18 @@ test("compact actions remain usable at narrow mobile widths",async t=>{
   for(const width of projects){
     const {open,page:p}=await surface(t,{width});
     await open("?demo=1#plugins");
+    await openDesk(p,"plugin");
     const filters=p.locator("#plugin-filters button");
     assert.ok(await filters.count()>=4);
     for (const control of await filters.all()){
       const box=await control.boundingBox(); assert.ok(box.height>=43.9&&box.x>=0&&box.x+box.width<=width+0.1);
     }
+    await closeDesk(p,"#plugin-filter-sheet");
     await p.locator('.plugin-more summary').first().click();
     assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
     await open("?demo=1#orders");
-    const ledger=p.locator("#team-ledger-open");
-    await ledger.click();
+    assert.ok((await p.locator(".order-row").first().boundingBox()).y<480);
+    await openLedger(p);
     assert.ok((await p.locator(".ledger-edit").first().boundingBox()).height>=44);
     assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
     await open("?demo=1#chats");
@@ -274,11 +285,13 @@ test("plugin pins survive a reload, never start a disabled module, and state and
   await p.getByRole("button",{name:"Закрепить Статус",exact:true}).click();
   await visible(p,'[data-plugin-id="alpha"].is-pinned');
   await p.reload(); await visible(p,'[data-plugin-id="alpha"].is-pinned');
+  await openDesk(p,"plugin");
   await p.locator('#plugin-filters [data-filter="pinned"]').click();
   assert.equal(await p.locator(".plugin-card").count(),1);
   assert.equal(await p.getByRole("switch",{name:"Включить Статус"}).getAttribute("aria-checked"),"false");
   await p.locator("#plugin-state").selectOption("on"); await visible(p,".plugin-empty");
-  await p.locator("#plugin-state").selectOption("off"); await p.locator("#plugin-search").fill("КоМаНдУ");
+  await p.locator("#plugin-state").selectOption("off"); await closeDesk(p,"#plugin-filter-sheet");
+  await p.locator("#plugin-search").fill("КоМаНдУ");
   assert.equal(await p.locator(".plugin-card").count(),1);
   await p.getByRole("button",{name:"Открепить Статус",exact:true}).click(); await visible(p,".plugin-empty");
   assert.deepEqual(requests.filter(r=>r.action==="plugin").map(r=>[r.body.action,r.body.value]),[["pin",true],["pin",false]]);
@@ -304,7 +317,7 @@ test("filtering a long live menu does not submit, retains original button IDs an
 
 test("owner can filter the whole team ledger, mark one demo order and see totals move without money transfers", async t=>{
   const {page:p,open,requests}=await surface(t);
-  await open("?demo=1#orders"); await p.locator("#team-ledger-open").click();
+  await open("?demo=1#orders"); await openLedger(p);
   const tile=k=>p.locator('#ledger-tabs [data-state="'+k+'"]');
   await p.locator("#ledger-rows .ledger-row").first().waitFor();
   assert.equal(await tile("all").locator("strong").innerText(),"3");
@@ -338,7 +351,9 @@ test("a sales page arriving during team loading gets exact annotations, not mist
   assert.equal(await p.locator(".team-order-meta").count(),0);
   release(); await p.locator('[data-team-order-id="OLD0001"] .team-order-person').waitFor();
   assert.equal(await p.locator('[data-team-order-id="OLD0001"] .team-order-person').innerText(),"Олег");
+  await openDesk(p,"order");
   await p.locator('#team-orders-filters [data-filter="unassigned"]').click();
+  await closeDesk(p,"#order-filter-sheet");
   assert.equal(await p.locator("#orders-list .order-row").count(),1);
   assert.match(await p.locator("#orders-list").innerText(),/NEW0002/);
   assert.ok(requests.filter(r=>r.action==="team-orders").every(r=>Array.isArray(r.body.order_ids)&&r.body.order_ids.length<=150));
@@ -352,12 +367,173 @@ test("a slow prior ledger filter cannot overwrite a more recent filter",async t=
     return {members:[{id:"1",name:"Я"}],self_id:"1",totals:{all:2,paid:1,unpaid:1},next:null,
       records:[{order_id:paid?"PAID01":"UNPAID02",assignee_id:"1",assignee_name:"Я",paid,updated_at:"2026-01-01T10:00:00Z",version:1}]};
   }});
-  await open("#orders");await p.locator("#team-ledger-open").click();await visible(p,".ledger-row");
+  await open("#orders");await openLedger(p);await visible(p,".ledger-row");
   await p.locator('#ledger-tabs [data-state="unpaid"]').click();await pending;
   await p.locator('#ledger-tabs [data-state="paid"]').click();await p.getByText("#PAID01",{exact:true}).waitFor();
   const received=p.waitForResponse(r=>r.url().endsWith("/team-orders")&&r.request().postDataJSON().state==="unpaid");
   release();await received;await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   assert.equal(await p.locator(".ledger-order strong").innerText(),"#PAID01");
+});
+
+test("one order sheet combines order state, executor, payout, and sends no order actions",async t=>{
+  const sale={buyer:"Buyer",date:"2026-01-02T10:00:00Z",status:"paid",price:50,currency:"RUB"};
+  const orders=[
+    {...sale,id:"STUDIO11",title:"Внутренний заказ команды"},
+    {...sale,id:"MYPAID02",title:"Личный закрытый",status:"closed"},
+    {...sale,id:"SOLO0003",title:"Свободный заказ"},
+    {...sale,id:"STUDIO04",title:"Другой заказ команды"},
+  ];
+  const records = [
+    {order_id:"STUDIO11",assignee_id:"2",assignee_name:"Исполнитель с очень длинным именем",paid:false,version:1},
+    {order_id:"MYPAID02",assignee_id:"1",assignee_name:"Я",paid:true,version:2},
+    {order_id:"STUDIO04",assignee_id:"2",assignee_name:"Исполнитель с очень длинным именем",paid:true,version:3},
+  ];
+  const members=[{id:"1",name:"Я"},{id:"2",name:"Исполнитель с очень длинным именем"}];
+  const {page:p,open,requests}=await surface(t,{signed:true,width:320,api(a,b){
+    if(a==="snapshot")return {...base,orders};
+    if(a==="team-orders")return {members,self_id:"1",records:records.filter(r=>b.order_ids.includes(r.order_id))};
+    if(a==="confirmation"){
+      assert.equal(b.operation,"list");return {confirmations:[orders[0],orders[2]],next_cursor:null};
+    }
+    if(a==="access")return {permissions:{orders:"Заказы"},access:[
+      {id:"A1",guest:"2",name:members[1].name,alias:members[1].name,permissions:["orders"]},
+    ]};
+  }});
+  await open("#orders"); await visible(p,'[data-team-order-id="STUDIO11"]');
+  await p.evaluate(()=>scrollTo(0,0)); await capture(p,"orders-320");
+  assert.equal(await p.getByRole("button",{name:"Изменить назначение заказа #STUDIO11"}).innerText(),"Изменить");
+  assert.equal(await p.locator('[data-team-order-id="SOLO0003"] .team-order-person').innerText(),"Без исполнителя");
+  assert.equal(await p.locator('[data-team-order-id="SOLO0003"] .team-order-state').count(),0);
+  assert.equal(await p.locator("#team-ledger-open").isVisible(),false);
+  await openDesk(p,"order");
+  const sheet=p.getByRole("dialog",{name:"Фильтры заказов"});
+  await sheet.getByRole("button",{name:"Без подтверждения 48 ч+"}).click();
+  await sheet.getByRole("group",{name:"Исполнитель"}).getByRole("button",{name:"Команда",exact:true}).click();
+  await sheet.getByRole("group",{name:"Отметка выплаты"}).getByRole("button",{name:"Без отметки",exact:true}).click();
+  await sheet.getByText("Показано: 1 из 2",{exact:true}).waitFor();
+  await capture(p,"orders-filters-320");
+  await closeDesk(p,"#order-filter-sheet");
+  assert.equal(await p.locator("#order-filter-count").innerText(),"3");
+  assert.equal(await p.locator(".order-row").count(),1);
+  assert.match(await p.locator(".team-order-row").innerText(),/STUDIO11.*Без отметки выплаты/s);
+  await p.getByRole("button",{name:"Изменить назначение заказа #STUDIO11"}).click();
+  assert.equal(await p.locator("#team-order-assignee").inputValue(),"2");
+  await p.locator("#team-order-close").click();
+  await p.locator("#order-tools-open").click();await p.getByRole("link",{name:/Имена участников/}).click();
+  await p.locator("#access-entries").getByRole("heading",{name:members[1].name}).waitFor();
+  assert.equal(requests.some(r=>["team-orders","confirmation","access"].includes(r.action) &&
+    !["list","open",undefined].includes(r.body.operation)),false);
+});
+
+test("guest order tools never expose owner ledger, names, confirmations, or editing",async t=>{
+  const order={id:"SHARED01",title:"Shared fixture",buyer:"Buyer",date:"2026-01-02T10:00:00Z",status:"paid",price:50,currency:"RUB"};
+  const {page:p,open,requests}=await surface(t,{signed:true,width:365,api(a,b){
+    if(a==="snapshot")return {...base,permissions:["orders"],account:{...base.account,key:"guest-fixture"},orders:[order]};
+    if(a==="team-orders")return {members:[],self_id:"2",records:b.order_ids.includes(order.id)?[
+      {order_id:order.id,assignee_id:"2",paid:false,version:1}
+    ]:[]};
+  }});
+  await open("?guest=guest-fixture#orders");await visible(p,".team-order-person");
+  assert.equal(await p.locator(".team-order-person").innerText(),"Назначено вам");
+  assert.equal(await p.locator(".team-edit-button").count(),0);
+  await openDesk(p,"order");
+  for(const id of ["#team-filter-group","#confirmation-filter"])assert.equal(await p.locator(id).isVisible(),false);
+  await closeDesk(p,"#order-filter-sheet");
+  await p.locator("#order-tools-open").click();
+  for(const id of ["#team-ledger-open","#team-member-names"])assert.equal(await p.locator(id).isVisible(),false);
+  assert.equal(await p.getByRole("button",{name:/Статистика/}).isVisible(),true);
+  assert.equal(requests.some(r=>["confirmation","access"].includes(r.action)),false);
+});
+
+test("mobile overview goes straight to the chart, plugin icons differ and only the open review tool receives its background",async t=>{
+  const {page:p,open,requests}=await surface(t,{signed:true,width:390,api(a,b){
+    if(a==="plugins")return {pins_available:true,plugins:["Status Plugin","CallSeller","AutoSmm"].map((name,i)=>({
+      uuid:String(i),name,version:"1",description:"Тест",installed:true,enabled:true,pinned:false,settings:true,
+    }))};
+    if(a==="menu")return {step:"test",blocks:[{text:"Настройки",rows:[[{id:0,label:"Сохранить"}]]}],alerts:[],prompt:false};
+    if(a==="profile")return {profile:{id:"20",name:"FixtureShop",rating:4.9,review_count:1,lot_count:1,badges:[],breakdown:{5:100},
+      reviews:[{rating:5,text:"Тестовый отзыв"}],lots:[{title:"Тестовый лот",category:"Тест",price:"54 ₽",url:"https://funpay.com/lots/offer?id=55"}]}};
+  }});
+  await open("#overview");
+  assert.equal(await p.locator("#overview .metrics + .overview-grid #chart").count(),1);
+  assert.equal(await p.locator("#overview .overview-shortcuts").count(),0);
+  await p.locator('[data-nav="plugins"]').click();await visible(p,'[data-plugin-id="2"]');
+  for(const [id,shape] of [["0","pulse"],["1","phone"],["2","trend"]]){
+    const card=p.locator('[data-plugin-id="'+id+'"]');
+    assert.equal(await card.locator(".tile-icon use").getAttribute("href"),"#i-"+shape);
+    const pin=card.getByRole("button",{name:/Закрепить/}), rect=await pin.boundingBox();
+    assert.ok(rect.height>=43.9 && rect.width>=43.9);
+    const bbox=await pin.locator("svg").evaluate(e=>{ const {width,height}=e.getBBox();return {width,height}; });
+    assert.ok(bbox.width>=9 && bbox.height>=13,JSON.stringify(bbox));
+  }
+  await openDesk(p,"plugin");await capture(p,"plugins-filters-390");
+  await p.evaluate(()=>window.Telegram.WebApp.BackButton.press());
+  await p.locator("#plugin-filter-sheet").waitFor({state:"hidden"});
+  await p.locator('[data-nav="bot"]').click();await visible(p,"#open-own-profile");
+  assert.equal(await p.locator("#open-own-profile strong").textContent(),"Мой профиль FunPay");
+  assert.equal(await p.locator("#bot .tools button").count(),8);
+  await capture(p,"bot-390");
+  await p.getByRole("button",{name:"Мой профиль FunPay",exact:true}).click();
+  const profile=p.getByRole("dialog",{name:"Мой профиль FunPay"});
+  await profile.getByRole("heading",{name:"FixtureShop",exact:true}).waitFor();
+  await profile.getByRole("link",{name:/Тестовый лот/}).waitFor();
+  await profile.getByRole("button",{name:"Отзывы",exact:true}).click();
+  await profile.getByText("Тестовый отзыв",{exact:true}).waitFor();
+  assert.deepEqual(requests.find(r=>r.action==="profile").body,{account:"9"});
+  await p.locator("#public-profile-close").click();
+  await p.locator('#bot [data-tool="review_replies"]').click();
+  await p.getByRole("button",{name:"Сохранить",exact:true}).waitFor();
+  assert.match(await p.locator("#panel").evaluate(e=>getComputedStyle(e).backgroundImage),/radial-gradient/);
+  await capture(p,"review-tool-390");
+  await p.locator("#panel-close").click();
+  await p.locator('#bot [data-tool="autoreply"]').click();
+  await p.getByRole("button",{name:"Сохранить",exact:true}).waitFor();
+  assert.doesNotMatch(await p.locator("#panel").evaluate(e=>getComputedStyle(e).backgroundImage),/radial-gradient/);
+});
+
+test("desk filters stay scrollable at Android keyboard-height and never strand the user in a sheet",async t=>{
+  for (const [section,name,id,search] of [
+    ["orders","order","#order-filter-sheet","#order-search"],
+    ["lots","lot","#lot-controls","#lot-search"],
+    ["plugins","plugin","#plugin-filter-sheet","#plugin-search"],
+  ]){
+    const {page:p,open}=await surface(t,{signed:true,width:320});
+    await open("?demo=1#"+section);
+    await p.locator(search).focus();
+    await p.setViewportSize({width:320,height:345});
+    await openDesk(p,name);
+    const dialog=p.locator(id);
+    assert.equal(await dialog.isVisible(),true);
+    const sizes=await dialog.evaluate(e=>{
+      const {x,y,right,bottom}=e.getBoundingClientRect();
+      const footer=e.querySelector("footer").getBoundingClientRect();
+      const content=e.querySelector(".desk-sheet-body");
+      return {x,y,right,bottom,footerBottom:footer.bottom,vertical:innerHeight,horizontal:innerWidth,
+        contentScrollHeight:content.scrollHeight,contentHeight:content.clientHeight,
+        contentScrollWidth:content.scrollWidth,contentWidth:content.clientWidth};
+    });
+    assert.ok(sizes.x>=0 && sizes.right<=sizes.horizontal && sizes.y>=0 &&
+      sizes.bottom<=sizes.vertical && sizes.footerBottom<=sizes.vertical,JSON.stringify(sizes));
+    assert.ok(sizes.contentScrollWidth<=sizes.contentWidth+1,JSON.stringify(sizes));
+    if(section==="orders"){
+      assert.ok(sizes.contentScrollHeight>sizes.contentHeight);
+      const refund=dialog.getByRole("button",{name:"Возвраты",exact:true});
+      const breaks=await refund.evaluate(e=>{
+        const range=document.createRange();range.selectNodeContents(e);
+        return range.getClientRects().length;
+      });
+      assert.equal(breaks,1);
+      await dialog.getByRole("button",{name:"Без отметки",exact:true}).click();
+      await capture(p,"orders-keyboard-height-320");
+    }
+    const done=dialog.getByRole("button",{name:"Готово",exact:true});
+    const hit=await done.boundingBox();
+    assert.ok(hit.height>=43.9 && hit.width>=43.9 && hit.y+hit.height<=345.1);
+    await p.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    assert.equal(await p.locator("#"+name+"-filters-open").evaluate(e=>document.activeElement===e),true);
+    assert.equal(await p.locator(section==="orders"?".order-row":section==="lots"?".lot-card":".plugin-card").first().isVisible(),true);
+  }
 });
 
 test("launching chat does not scrape sales or lots; only the opened section loads once and is reused",async t=>{
@@ -408,25 +584,66 @@ test("revoked team access clears drafts, hidden rows and cached buyer data",asyn
   for(const secret of ["PRIVATE_BUYER","PRIVATE_LOT","PRIVATE_PREVIEW","PRIVATE_DRAFT"]) assert.equal(scene.includes(secret),false,secret);
 });
 
+test("revoked lot access dismisses filters and clears prior category, rows and counts",async t=>{
+  let revoked=false;
+  const {page:p,open}=await surface(t,{signed:true,width:320,api(a,_b,url){
+    if(a!=="snapshot")return;
+    if(revoked)return {status:403,json:{error:"Доступ отозван",access_revoked:true}};
+    return {...base,permissions:["lots"],account:{...base.account,key:"guest-fixture"},
+      lots:url.searchParams.has("part")?[
+        {id:"8",title:"PRIVATE_LOT_NAME",category:"PRIVATE_CATEGORY",amount:2,price:50,currency:"RUB"},
+      ]:null};
+  }});
+  await p.clock.install();
+  await open("?guest=guest-fixture#lots");
+  await p.getByText("PRIVATE_LOT_NAME",{exact:true}).waitFor();
+  await openDesk(p,"lot");
+  await p.locator("#lot-category").selectOption("PRIVATE_CATEGORY");
+  assert.equal(await p.locator("#lot-sheet-result").textContent(),"Показано: 1 из 1");
+  revoked=true;
+  await p.clock.fastForward(12_000);
+  await p.locator('body[data-state="unavailable"]').waitFor();
+  await p.locator("#lot-controls").waitFor({state:"hidden"});
+  const scene=await p.evaluate(()=>document.body.textContent);
+  for(const old of ["PRIVATE_LOT_NAME","PRIVATE_CATEGORY","Показано: 1 из 1"])
+    assert.equal(scene.includes(old),false,old);
+});
+
 test("stock filters distinguish zero, low and unpublished quantities without touching marketplace",async t=>{
   const rows=[
     ["01","Витрина 20","Steam",null],["02","Витрина 3","Steam",2],
     ["03","Другой раздел","Discord",0],["04","Витрина 11","Steam",9],["05","Пусто","Steam",0],
-  ].map(([id,title,category,amount])=>({id,title,category,amount,price:50,currency:"RUB",auto:true}));
+  ].map(([id,title,category,amount])=>({id,title,category,amount,price:50,currency:"RUB",auto:id!=="05"}));
   const {page:p,open,requests}=await surface(t,{signed:true,width:320,api(a,b,url){
     if(a==="snapshot")return {...base,lots:url.searchParams.get("part")==="lots"?rows:null};
   }});
   await open("#lots");await p.locator("#lots-list .lot-card").first().waitFor();
-  await p.getByText("Остаток не указан",{exact:true}).waitFor();await p.locator("#lot-controls summary").click();
+  for(const name of ["Создать лот","Поднятие лотов","Автовыдача"])
+    assert.equal(await p.getByRole("button",{name,exact:true}).isVisible(),true,name);
+  for(const name of ["Мои лоты","Каталог FunPay"])
+    assert.equal(await p.locator("#lots .commerce-tabs").getByRole("link",{name,exact:true}).isVisible(),true,name);
+  await capture(p,"lots-320");
+  await p.getByText("Остаток не указан",{exact:true}).waitFor();await openDesk(p,"lot");
   await p.locator("#lot-category").selectOption("Steam");await p.locator("#lot-sort").selectOption("stock");
   assert.deepEqual(await p.locator(".lot-card strong").allTextContents(),["Пусто","Витрина 3","Витрина 11","Витрина 20"]);
   await p.locator('#lot-filters [data-filter="low"]').click();
   assert.deepEqual(await p.locator(".lot-card strong").allTextContents(),["Витрина 3"]);
   await p.locator('#lot-filters [data-filter="empty"]').click();
   assert.deepEqual(await p.locator(".lot-card strong").allTextContents(),["Пусто"]);
+  await p.getByRole("checkbox",{name:"Только с автовыдачей"}).check();
+  assert.equal(await p.locator(".lot-card").count(),0);
+  assert.equal(await p.locator("#lot-sheet-result").textContent(),"Показано: 0 из 5");
+  await p.locator('#lot-filters [data-filter="unknown"]').click();
+  assert.deepEqual(await p.locator(".lot-card strong").allTextContents(),["Витрина 20"]);
+  await capture(p,"lots-filters-320");
+  await closeDesk(p,"#lot-controls");
   await p.locator("#lot-search").fill("нет такого");assert.equal(await p.locator(".lot-card").count(),0);
-  await p.locator("#lot-reset").click();assert.equal(await p.locator(".lot-card").count(),5);
+  await openDesk(p,"lot");
+  await p.locator("#lot-reset").click();assert.equal(await p.locator(".lot-card").count(),0);
   assert.equal(await p.locator("#lot-sort").inputValue(),"source");assert.equal(await p.locator("#lot-category").inputValue(),"");
+  await closeDesk(p,"#lot-controls");
+  assert.equal(await p.locator("#lot-search").inputValue(),"нет такого");
+  await p.locator("#lot-search").clear();assert.equal(await p.locator(".lot-card").count(),5);
   assert.equal(requests.some(r=>r.action!=="snapshot"),false);
 });
 
@@ -454,17 +671,11 @@ test("cabinet, plugin workshop, team ledger and thread fit small phones and desk
     const sizes=await p.locator(scope).evaluate(e=>({content:e.scrollWidth,box:e.clientWidth}));
     assert.ok(sizes.content<=sizes.box+1,"horizontal overflow in "+scope+": "+JSON.stringify(sizes));
   }
-  async function capture(p,name){
-    const dir=process.env.WORKBENCH_SCREENSHOTS;
-    if(!dir)return;
-    await fs.mkdir(dir,{recursive:true});
-    await p.screenshot({path:path.join(dir,name+".png"),animations:"disabled",timeout:5000});
-  }
   for(const width of [320,390,768,1280]){
     const {page:p,open}=await surface(t,{width});await open("?demo=1#plugins");
     await p.locator(".plugin-card").first().waitFor();await check(p);await check(p,"#plugins");
     if(width===390||width===1280)await capture(p,"plugins-"+width);
-    await p.locator('[data-nav="orders"]').click();await p.locator("#team-ledger-open").click();
+    await p.locator('[data-nav="orders"]').click();await openLedger(p);
     await p.locator(".ledger-row").first().waitFor();await check(p,"#team-ledger");await check(p,".ledger-body");
     if(width===390)await capture(p,"ledger-"+width);
     await p.locator("#ledger-close").click();await p.locator('[data-nav="chats"]').click();

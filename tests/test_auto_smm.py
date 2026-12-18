@@ -41,7 +41,9 @@ def test_target_url_validation(value, expected):
     assert plugin._validate_target_url(value) == expected
 
 
-@pytest.mark.parametrize("value", ["t.me/example", "ftp://example.com", "https:///missing"])
+@pytest.mark.parametrize("value", ["t.me/example", "ftp://example.com", "https:///missing",
+                                   "https://t.me/a\n#да ORDER001", "https://t.me/a https://t.me/b",
+                                   "https://t.me/a\u2028example"])
 def test_target_url_rejects_incomplete_links(value):
     with pytest.raises(ValueError):
         plugin._validate_target_url(value)
@@ -213,10 +215,10 @@ def test_buyer_link_is_confirmed_before_submission(monkeypatch):
     async def active_job(*_args):
         return job
 
-    async def send(_job, text):
-        messages.append(text)
+    async def send_confirmation(job_id):
+        messages.append((job_id,job["target_url"]))
 
-    async def submit(job_id):
+    async def submit(job_id, revision):
         submissions.append(job_id)
 
     async def set_link(active, status, target_url):
@@ -227,7 +229,7 @@ def test_buyer_link_is_confirmed_before_submission(monkeypatch):
 
     monkeypatch.setattr(plugin, "_active_buyer_job", active_job)
     monkeypatch.setattr(plugin, "_set_buyer_link", set_link)
-    monkeypatch.setattr(plugin, "_funpay_send", send)
+    monkeypatch.setattr(plugin, "_send_link_confirmation", send_confirmation)
     monkeypatch.setattr(plugin, "_submit_job", submit)
 
     payload = {
@@ -243,7 +245,7 @@ def test_buyer_link_is_confirmed_before_submission(monkeypatch):
         (9, {"target_url": "https://t.me/example", "status": "link_confirmation"})
     ]
     assert submissions == []
-    assert "#да" in messages[-1]
+    assert messages == [(9,"https://t.me/example")]
 
     payload["text"] = "#да"
     asyncio.run(plugin._process_funpay_message(payload))
@@ -257,11 +259,13 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
         "id": 12,
         "chat_id": "users-100-200",
         "status": "awaiting_link",
+        "link_revision": 0,
     }
     rebound_job = {
         "id": 12,
         "chat_id": "987654",
         "status": "awaiting_link",
+        "link_revision": 0,
     }
 
     class FakeDatabase:
@@ -274,15 +278,16 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
         async def execute(self, query, *args):
             database_calls.append((query, args))
 
-    async def funpay_send(_job, text):
-        sent.append(text)
+    async def send_confirmation(job_id):
+        # The real prompt content and retries are checked with PostgreSQL.
+        sent.append(job_id)
 
     fake_database = FakeDatabase()
     monkeypatch.setattr(plugin, "_db", lambda: fake_database)
     monkeypatch.setattr(plugin, "_telegram_id", lambda: 7)
     from types import SimpleNamespace
     monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=SimpleNamespace(id=200)))
-    monkeypatch.setattr(plugin, "_funpay_send", funpay_send)
+    monkeypatch.setattr(plugin, "_send_link_confirmation", send_confirmation)
 
     asyncio.run(
         plugin._process_funpay_message(
@@ -299,10 +304,10 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
     lookup_args = database_calls[0][1]
     assert lookup_args == (7, "987654", 100, 200, "users-100-200", None)
     assert any(
-        "SET chat_id=$3" in query and args[-1] == "987654"
+        "SET chat_id=$3" in query and "seller_id=$4" in query and args == (7,12,"987654",200)
         for query, args in database_calls
     )
-    assert sent and "#да" in sent[-1] and "#изменить" in sent[-1]
+    assert sent == [12]
 
 
 async def _async_value(value):

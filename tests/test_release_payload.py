@@ -32,10 +32,10 @@ from urllib.parse import urlsplit
 sys.path.insert(0,sys.argv[1])
 import run_bot, bot, miniapp_server, miniapp_plugin_pins, miniapp_team_orders, miniapp_catalog
 from ready_plugins import AutoSmm, auto_smm_order
-from FunPayAPI.common import chat_targets
+from FunPayAPI.common import chat_targets, order_evidence
 from bs4 import BeautifulSoup
 root=Path(sys.argv[1])
-for module in (run_bot,bot,miniapp_server,miniapp_plugin_pins,miniapp_team_orders,miniapp_catalog,AutoSmm,auto_smm_order,chat_targets):
+for module in (run_bot,bot,miniapp_server,miniapp_plugin_pins,miniapp_team_orders,miniapp_catalog,AutoSmm,auto_smm_order,chat_targets,order_evidence):
     assert Path(module.__file__).is_relative_to(root), module.__name__
 soup=BeautifulSoup((root/'miniapp/index.html').read_text(),'html.parser')
 for attr in [c.get('src') or c.get('href') for c in soup.select('script[src], link[href]')]:

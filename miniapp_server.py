@@ -1030,7 +1030,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "catalog.js", "catalog.css", "refined-controls.css", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
+        if name not in {"app.css", "app.js", "catalog.js", "catalog.css", "refined-controls.css", "desk-layout.css", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 

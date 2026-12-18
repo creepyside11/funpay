@@ -12,11 +12,12 @@
   <link rel="stylesheet" href="/miniapp/profiles.css?v=2">
   <link rel="stylesheet" href="/miniapp/catalog.css?v=1">
   <link rel="stylesheet" href="/miniapp/refined-controls.css?v=1">
+  <link rel="stylesheet" href="/miniapp/desk-layout.css?v=1">
   <script defer src="/miniapp/profiles.js?v=1"></script>
   <script defer src="/miniapp/photos.js?v=1"></script>
   <script defer src="/miniapp/ledger.js?v=workbench-1"></script>
   <script defer src="/miniapp/catalog.js?v=1"></script>
-  <script defer src="/miniapp/app.js?v=catalog-1"></script>
+  <script defer src="/miniapp/app.js?v=desk-1"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -43,7 +44,11 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 4 4 4-5 5 5"/></symbol>
-    <symbol id="i-pin" viewBox="0 0 24 24"><path d="m14 3 7 7-2 2-2-1-4 4v3l-2 1-3-3-5 5m5-5-3-3 1-2h3l4-4-1-2z"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M8 3h8v6c0 1.2 1 2.2 2 2.6V14H6v-2.4c1-.4 2-1.4 2-2.6V3ZM12 14v7"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M7 3H4a1 1 0 0 0-1 1c0 9.4 7.6 17 17 17a1 1 0 0 0 1-1v-3l-5-2-1.6 2a14 14 0 0 1-7.4-7.4L9 8 7 3Z"/></symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M6 12h3l2-4 3 8 2-4h2"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m15 6 3 3m-12 8 3-.8 10-10a2.1 2.1 0 0 0-3-3l-10 10L5 18Z"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
   </svg>
 
   <div class="shell">
@@ -109,12 +114,6 @@
           </article>
         </div>
 
-        <div class="shortcuts">
-          <a href="#chats"><svg class="icon"><use href="#i-chat"/></svg><span>Чаты<small>Ответить покупателям</small></span></a>
-          <a href="#plugins"><svg class="icon"><use href="#i-plug"/></svg><span>Плагины<small>Настроить модули</small></span></a>
-          <a href="#catalog"><svg class="icon"><use href="#i-search"/></svg><span>Каталог<small>Посмотреть предложения FunPay</small></span></a>
-          <button data-tool="statistics"><svg class="icon"><use href="#i-trend"/></svg><span>Статистика<small>Посмотреть продажи</small></span></button>
-        </div>
         <div class="overview-grid">
           <article class="panel activity" aria-labelledby="activity-title">
             <div class="panel-head"><div><h2 id="activity-title">Заказы за 7 дней</h2><p id="activity-caption">По дате оформления · МСК</p></div><span class="tile-icon amber"><svg class="icon"><use href="#i-trend"/></svg></span></div>
@@ -139,37 +138,63 @@
 
       <section id="orders" class="screen" aria-labelledby="orders-title" hidden>
         <div class="page-head"><div><h1 id="orders-title">Заказы</h1><p id="order-subtitle">Последние продажи на FunPay</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-bag"/></svg></span></div>
-        <div class="actions"><button data-tool="pending_orders">В работе</button><button data-tool="order_lookup">Найти по ID</button><button data-tool="statistics">Статистика</button></div>
-        <article class="panel collection">
+        <div class="desk-top">
+          <div class="desk-actions">
+            <button type="button" class="button button-primary" data-tool="pending_orders"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>В работе</button>
+            <button type="button" class="button button-secondary" data-tool="order_lookup">Найти по ID</button>
+            <button type="button" id="order-tools-open" class="button button-secondary" aria-haspopup="dialog" aria-controls="order-tools-sheet"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg>Ещё</button>
+          </div>
+          <div class="desk-searchbar">
+            <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="order-search" type="search" placeholder="Поиск заказа" aria-label="Поиск по заказам" maxlength="160" autocomplete="off"></label>
+            <button type="button" id="order-filters-open" class="button desk-filter-action" aria-haspopup="dialog" aria-controls="order-filter-sheet"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>Фильтры<span class="desk-count" id="order-filter-count" hidden></span></button>
+          </div>
           <div class="scope-filter" id="order-buyer-filter" hidden><span>Покупатель: <strong></strong></span><button type="button" aria-label="Показать заказы всех покупателей">Сбросить</button></div>
-          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="order-search" type="search" placeholder="Поиск по заказам" aria-label="Поиск по заказам" maxlength="160" autocomplete="off"></label>
-          <div class="filters" id="order-filters" aria-label="Фильтр заказов">
+          <p class="desk-summary" id="order-filter-summary" role="status" hidden></p>
+        </div>
+        <dialog id="order-filter-sheet" class="desk-sheet" aria-labelledby="order-filter-title">
+          <header class="desk-sheet-head"><div><p>ЗАКАЗЫ</p><h2 id="order-filter-title">Фильтры заказов</h2></div><button type="button" class="icon-button" data-desk-close aria-label="Закрыть фильтры заказов"><svg class="icon"><use href="#i-x"/></svg></button></header>
+          <div class="desk-sheet-body">
+          <div class="desk-filter-group"><h3>Статус заказа</h3><div class="filters" id="order-filters" role="group" aria-label="Статус заказа">
             <button type="button" data-filter="all" aria-pressed="true">Все</button>
             <button type="button" data-filter="paid" aria-pressed="false">Оплачены</button>
             <button type="button" data-filter="closed" aria-pressed="false">Закрыты</button>
             <button type="button" data-filter="refund" aria-pressed="false">Возвраты</button>
             <button type="button" data-filter="confirmation" id="confirmation-filter" aria-pressed="false">Без подтверждения 48 ч+</button>
-          </div>
-          <aside id="team-orders-tools" class="team-orders-tools" hidden aria-labelledby="team-orders-title">
-            <div class="team-orders-header">
-              <div><h3 id="team-orders-title">Работа команды</h3><p id="team-orders-caption">Исполнители и отметки о выплатах</p></div>
-              <div class="team-orders-tools-actions">
-                <a class="team-member-names" id="team-member-names" href="#access" hidden>Имена участников</a>
-                <button type="button" class="team-reload" id="team-orders-refresh" aria-label="Обновить отметки команды"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-              </div>
-            </div>
-            <div class="filters" id="team-orders-filters" aria-label="Фильтр по исполнителю и выплате" hidden>
+          </div></div>
+          <div class="desk-filter-group" id="team-filter-group" hidden>
+            <h3>Исполнитель</h3><div class="filters" id="team-orders-filters" role="group" aria-label="Исполнитель">
               <button type="button" data-filter="all" aria-pressed="true">Все</button>
               <button type="button" data-filter="mine" aria-pressed="false">Мои</button>
               <button type="button" data-filter="team" aria-pressed="false">Команда</button>
-              <button type="button" data-filter="unpaid" aria-pressed="false">Без отметки выплаты</button>
               <button type="button" data-filter="unassigned" aria-pressed="false">Без исполнителя</button>
             </div>
-            <button type="button" class="ledger-launch" id="team-ledger-open" aria-haspopup="dialog" aria-controls="team-ledger" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-wallet"/></svg><span><strong>Ведомость команды</strong><small>Заказы и отметки по исполнителям за всё время</small></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
-            </button>
-            <p class="team-orders-status" id="team-orders-status" role="status" hidden></p>
-          </aside>
+            <h3>Отметка выплаты</h3><div class="filters" id="payout-filters" role="group" aria-label="Отметка выплаты">
+              <button type="button" data-filter="all" aria-pressed="true">Все</button>
+              <button type="button" data-filter="paid" aria-pressed="false">Отмечена</button>
+              <button type="button" data-filter="unpaid" aria-pressed="false">Без отметки</button>
+            </div>
+            <p>Показывает внутренние отметки по назначенным заказам. Выплаты здесь не проводятся.</p>
+          </div>
+          </div>
+          <footer class="desk-sheet-footer">
+            <p class="desk-sheet-result" id="order-sheet-result" role="status"></p>
+            <div class="desk-sheet-buttons"><button type="button" class="button button-secondary" id="order-filter-reset">Сбросить</button><button type="button" class="button button-primary" data-desk-close>Готово</button></div>
+          </footer>
+        </dialog>
+        <dialog id="order-tools-sheet" class="desk-sheet" aria-labelledby="order-tools-title">
+          <header class="desk-sheet-head"><div><p>ЗАКАЗЫ</p><h2 id="order-tools-title">Действия с заказами</h2></div><button type="button" class="icon-button" data-desk-close aria-label="Закрыть действия с заказами"><svg class="icon"><use href="#i-x"/></svg></button></header>
+          <div class="desk-sheet-body">
+            <button type="button" class="desk-menu-action" data-tool="statistics"><svg class="icon"><use href="#i-trend"/></svg><span><strong>Статистика</strong><small>Заказы и выручка по периодам</small></span><svg class="icon"><use href="#i-arrow"/></svg></button>
+            <aside id="team-orders-tools" class="desk-filter-group" hidden aria-labelledby="team-orders-title">
+              <div><h3 id="team-orders-title">Команда</h3><p id="team-orders-caption">Назначения и отметки о выплатах</p></div>
+              <button type="button" class="desk-menu-action" id="team-ledger-open" aria-haspopup="dialog" aria-controls="team-ledger" hidden><svg class="icon"><use href="#i-wallet"/></svg><span><strong>Ведомость команды</strong><small>Назначения и выплаты за всё время</small></span><svg class="icon"><use href="#i-arrow"/></svg></button>
+              <a class="desk-menu-action" id="team-member-names" href="#access" hidden><svg class="icon"><use href="#i-user"/></svg><span><strong>Имена участников</strong><small>Как коллеги отображаются в кабинете</small></span><svg class="icon"><use href="#i-arrow"/></svg></a>
+              <button type="button" class="button button-secondary desk-reload-team" id="team-orders-refresh"><svg class="icon"><use href="#i-refresh"/></svg>Обновить отметки команды</button>
+              <p class="team-orders-status" id="team-orders-status" role="status" hidden></p>
+            </aside>
+          </div>
+        </dialog>
+        <article class="order-stack" aria-label="Список заказов">
           <aside class="confirmation-tip" id="confirmation-tip" hidden><svg class="icon"><use href="#i-clock"/></svg><div>
             <strong>Оплачены больше двух суток назад</strong><p>Возраст считается по дате заказа. Готовь обращение только если заказ выполнен.</p>
           </div></aside>
@@ -182,22 +207,33 @@
         <div class="page-head"><div><h1 id="lots-title">Мои лоты</h1><p>Объявления в вашем профиле FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-box"/></svg></span></div>
         <nav class="commerce-tabs" aria-label="Объявления"><a href="#lots" aria-current="page">Мои лоты</a><a href="#catalog"><svg class="icon"><use href="#i-search"/></svg>Каталог FunPay</a></nav>
         <div class="actions"><button data-tool="fp_lot_create"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Создать лот</button><button data-tool="auto_raise">Поднятие лотов</button><button type="button" id="shared-raise" hidden>Поднять лоты</button><button data-tool="delivery">Автовыдача</button></div>
-        <div class="lot-toolbar">
-          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="lot-search" type="search" placeholder="Поиск по лотам" aria-label="Поиск по лотам" maxlength="160" autocomplete="off"></label>
-          <div class="filters stock-tabs" id="lot-filters" aria-label="Фильтр лотов">
-            <button type="button" data-filter="all" aria-pressed="true">Все</button>
-            <button type="button" data-filter="auto" aria-pressed="false">С автовыдачей</button>
-            <button type="button" data-filter="low" aria-pressed="false">Осталось 1–3 шт.</button>
-            <button type="button" data-filter="empty" aria-pressed="false">Нулевой остаток</button>
+        <div class="desk-top lot-toolbar">
+          <div class="desk-searchbar">
+            <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="lot-search" type="search" placeholder="Найти лот" aria-label="Поиск по лотам" maxlength="160" autocomplete="off"></label>
+            <button type="button" id="lot-filters-open" class="button desk-filter-action" aria-haspopup="dialog" aria-controls="lot-controls"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>Фильтры<span class="desk-count" id="lot-filter-count" hidden></span></button>
           </div>
-          <details class="lot-controls" id="lot-controls"><summary>Категория и сортировка</summary>
-            <div class="lot-control-fields">
-              <label>Категория<select id="lot-category"><option value="">Все категории</option></select></label>
-              <label>Порядок<select id="lot-sort"><option value="source">Как на FunPay</option><option value="stock">Сначала меньший остаток</option><option value="name">По названию</option></select></label>
-            </div>
-          </details>
-          <div class="lot-result"><span id="lot-result" role="status" aria-live="polite"></span><button id="lot-reset" type="button" hidden>Сбросить фильтры</button></div>
+          <p class="desk-summary" id="lot-result" role="status" aria-live="polite"></p>
         </div>
+        <dialog class="desk-sheet" id="lot-controls" aria-labelledby="lot-filter-title">
+          <header class="desk-sheet-head"><div><p>МОИ ЛОТЫ</p><h2 id="lot-filter-title">Фильтры лотов</h2></div><button type="button" class="icon-button" data-desk-close aria-label="Закрыть фильтры лотов"><svg class="icon"><use href="#i-x"/></svg></button></header>
+          <div class="desk-sheet-body">
+            <div class="lot-control-fields">
+              <label>Категория<select id="lot-category" aria-label="Категория"><option value="">Все категории</option></select></label>
+              <label>Порядок<select id="lot-sort"><option value="source">Как на FunPay</option><option value="stock">По остатку ↑</option><option value="name">По названию</option></select></label>
+            </div>
+            <div class="desk-filter-group"><h3>Остаток</h3><div class="filters stock-tabs" id="lot-filters" role="group" aria-label="Остаток лотов">
+              <button type="button" data-filter="all" aria-pressed="true">Любой</button>
+              <button type="button" data-filter="low" aria-pressed="false">Осталось 1–3 шт.</button>
+              <button type="button" data-filter="empty" aria-pressed="false">Нулевой остаток</button>
+              <button type="button" data-filter="unknown" aria-pressed="false">Не указан</button>
+            </div></div>
+            <label class="desk-check"><input type="checkbox" id="lot-auto-only">Только с автовыдачей</label>
+          </div>
+          <footer class="desk-sheet-footer">
+            <p class="desk-sheet-result" id="lot-sheet-result" role="status"></p>
+            <div class="desk-sheet-buttons"><button id="lot-reset" type="button" class="button button-secondary">Сбросить</button><button type="button" class="button button-primary" data-desk-close>Готово</button></div>
+          </footer>
+        </dialog>
         <div class="lots-grid" id="lots-list"></div>
       </section>
 
@@ -233,11 +269,24 @@
       </section>
       <section id="plugins" class="screen" hidden>
         <div class="page-head"><div><h1>Плагины</h1><p id="plugin-count">Управление модулями FunPay</p></div><span class="tile-icon violet"><svg class="icon"><use href="#i-plug"/></svg></span></div>
-        <div class="plugin-workbench">
-          <label class="search plugin-search"><svg class="icon"><use href="#i-search"/></svg><input id="plugin-search" type="search" placeholder="Название или описание плагина" aria-label="Поиск по плагинам" maxlength="160" autocomplete="off"></label>
-          <div class="filters" id="plugin-filters" aria-label="Разделы плагинов"><button type="button" data-filter="all" aria-pressed="true">Все</button><button type="button" data-filter="installed" aria-pressed="false">Мои</button><button type="button" data-filter="pinned" aria-pressed="false">Закреплённые</button><button type="button" data-filter="catalog" aria-pressed="false">Каталог</button></div>
-          <div class="plugin-tools"><label for="plugin-state">Состояние <select id="plugin-state"><option value="all">Любое</option><option value="on">Включены</option><option value="off">Выключены</option></select></label><span id="plugin-results" role="status"></span></div>
+        <div class="desk-top">
+          <div class="desk-searchbar">
+            <label class="search plugin-search"><svg class="icon"><use href="#i-search"/></svg><input id="plugin-search" type="search" placeholder="Найти плагин" aria-label="Поиск по плагинам" maxlength="160" autocomplete="off"></label>
+            <button type="button" id="plugin-filters-open" class="button desk-filter-action" aria-haspopup="dialog" aria-controls="plugin-filter-sheet"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>Фильтры<span class="desk-count" id="plugin-filter-count" hidden></span></button>
+          </div>
+          <p id="plugin-results" class="desk-summary" role="status"></p>
         </div>
+        <dialog id="plugin-filter-sheet" class="desk-sheet" aria-labelledby="plugin-filter-title">
+          <header class="desk-sheet-head"><div><p>ПЛАГИНЫ</p><h2 id="plugin-filter-title">Фильтры плагинов</h2></div><button type="button" class="icon-button" data-desk-close aria-label="Закрыть фильтры плагинов"><svg class="icon"><use href="#i-x"/></svg></button></header>
+          <div class="desk-sheet-body">
+            <div class="desk-filter-group"><h3>Раздел</h3><div class="filters" id="plugin-filters" role="group" aria-label="Разделы плагинов"><button type="button" data-filter="all" aria-pressed="true">Все</button><button type="button" data-filter="installed" aria-pressed="false">Мои</button><button type="button" data-filter="pinned" aria-pressed="false">Закреплённые</button><button type="button" data-filter="catalog" aria-pressed="false">Каталог</button></div></div>
+            <label class="desk-select">Состояние<select id="plugin-state" aria-label="Состояние"><option value="all">Любое</option><option value="on">Включены</option><option value="off">Выключены</option></select></label>
+          </div>
+          <footer class="desk-sheet-footer">
+            <p class="desk-sheet-result" id="plugin-sheet-result" role="status"></p>
+            <div class="desk-sheet-buttons"><button id="plugin-filter-reset" type="button" class="button button-secondary">Сбросить</button><button type="button" class="button button-primary" data-desk-close>Готово</button></div>
+          </footer>
+        </dialog>
         <p id="plugin-pin-note" class="plugin-note" hidden>Закрепления временно недоступны. Остальные настройки работают.</p>
         <div id="plugin-list"></div>
       </section>
@@ -248,9 +297,9 @@
             <span class="tile-icon amber"><svg class="icon"><use href="#i-wallet"/></svg></span>
             <h2 id="profile-name">FunPay</h2><p id="profile-status">Загрузка подключения</p>
             <select id="accounts" aria-label="Выбрать аккаунт" hidden></select>
-            <button type="button" id="open-own-profile" class="profile-launch" aria-haspopup="dialog" aria-controls="public-profile" aria-describedby="own-profile-caption" disabled>
+            <button type="button" id="open-own-profile" class="profile-launch" aria-haspopup="dialog" aria-controls="public-profile" aria-labelledby="own-profile-label" aria-describedby="own-profile-caption" disabled>
               <svg class="icon" aria-hidden="true"><use href="#i-id"/></svg>
-              <span><strong>Мой профиль FunPay</strong><small id="own-profile-caption">Проверяем подключение…</small></span>
+              <span><strong id="own-profile-label">Мой профиль FunPay</strong><small id="own-profile-caption">Проверяем подключение…</small></span>
               <svg class="icon profile-launch-arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
             </button>
             <a id="profile-link" class="button button-secondary" target="_blank" rel="noopener noreferrer" hidden>Профиль на сайте FunPay <svg class="icon"><use href="#i-up"/></svg></a>

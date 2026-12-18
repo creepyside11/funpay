@@ -207,7 +207,7 @@ READY_PLUGINS = (
         AUTO_SMM_PLUGIN_UUID,
         "AutoSmm.py",
         "AutoSmm",
-        "1.4.0",
+        "1.5.0",
         "Массовая публикация с ИИ и автоматические SMM-заказы",
         "ИИ оформляет лоты по образцу и выбирает раздел услуг. Цена за штуку учитывает наценку. "
         "Позволяет привязать несколько лотов FunPay к разным услугам совместимого SMM API. "
@@ -870,6 +870,10 @@ class Database:
         await self.execute(plugin_pin_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
         await self.execute(chat_times.DB_SCHEMA)
+        # A persistent rollout boundary must exist before a runner can see
+        # any paid purchases. Restarting must never move it or admit history.
+        from ready_plugins.auto_smm_order import RELEASE_SCHEMA as autosmm_release_schema
+        await self.execute(autosmm_release_schema)
         await self.migrate_legacy_marketplace_accounts()
         await self.seed_official_plugins()
         await self.seed_official_playerok_plugins()

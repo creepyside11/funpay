@@ -7,6 +7,7 @@ import FunPayAPI.common.enums
 from FunPayAPI.common.utils import parse_currency, RegularExpressions, strip_invisible_suffix
 from .common.chat_times import RecentChatClocks, bookmark_clock
 from .common.chat_media import extract_avatar, extract_chat_image
+from .common.order_evidence import offer_values, trusted_time
 from .types import PaymentMethod, CalcResult
 
 if TYPE_CHECKING:
@@ -177,7 +178,7 @@ class Account:
 
     def method(self, request_method: Literal["post", "get"], api_method: str, headers: dict, payload: Any,
                exclude_phpsessid: bool = False, raise_not_200: bool = False,
-               locale: Literal["ru", "en", "uk"] | None = None) -> requests.Response:
+               locale: Literal["ru", "en", "uk"] | None = None, *, allow_replay: bool = True) -> requests.Response:
         """
         Отправляет запрос к FunPay. Добавляет в заголовки запроса user_agent и куки.
 
@@ -197,6 +198,7 @@ class Account:
         :type exclude_phpsessid: :obj:`bool`
 
         :param raise_not_200: возбуждать ли исключение, если статус код ответа != 200?
+        :param allow_replay: разрешить ли повторы и перенаправления запроса?
         :type raise_not_200: :obj:`bool`
 
         :return: объект ответа.
@@ -242,8 +244,28 @@ class Account:
         response = None
         for attempt in range(1, 11):
             with self._request_lock:
-                response = self.session.request(url=link, data=payload, allow_redirects=False, **kwargs)
+                if allow_replay:
+                    response = self.session.request(url=link, data=payload, allow_redirects=False, **kwargs)
+                else:
+                    # The normal adapter repeats POSTs on read errors/5xx.
+                    # For a non-idempotent write, keep the same session and
+                    # cookies but do not replay even at the transport layer.
+                    adapter = self.session.get_adapter(link)
+                    original = adapter.max_retries
+                    try:
+                        adapter.max_retries = Retry(total=0)
+                        response = self.session.request(url=link, data=payload, allow_redirects=False, **kwargs)
+                    finally:
+                        adapter.max_retries = original
                 self.__update_cookies(response)
+            if not allow_replay:
+                # Do not let redirects or the managed 429 loop issue a
+                # second write. The caller can classify the first result.
+                if response.status_code == 429:
+                    self.last_429_err_time = time.time()
+                if response.headers.get("Location","").endswith("account/login"):
+                    raise exceptions.UnauthorizedError(response)
+                break
             if response.status_code == 429:
                 self.last_429_err_time = time.time()
                 if attempt == 10:
@@ -321,12 +343,13 @@ class Account:
         self.__initiated = True
         return self
 
-    def runner_request(self, payload: dict) -> requests.Response:
+    def runner_request(self, payload: dict, *, allow_replay: bool = True) -> requests.Response:
         """
         Отправляет запрос к эндпоинту `runner/` с указанной полезной нагрузкой.
 
         :param payload: словарь с данными для отправки.
         :type payload: dict
+        :param allow_replay: разрешить ли повтор запроса через HTTP-адаптер?
 
         :return: объект ответа.
         :rtype: requests.Response
@@ -339,7 +362,8 @@ class Account:
         payload["csrf_token"] = self.csrf_token
         payload["objects"] = json.dumps(payload.get("objects", []))
         payload["request"] = False if not payload.get("request") else json.dumps(payload["request"])
-        response = self.method("post", "runner/", headers, payload, raise_not_200=True)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", "runner/", headers, payload, raise_not_200=True, **options)
 
         return response
 
@@ -853,7 +877,8 @@ class Account:
     def send_message(self, chat_id: int | str, text: Optional[str] = None, chat_name: Optional[str] = None,
                      interlocutor_id: Optional[int] = None,
                      image_id: Optional[int] = None, add_to_ignore_list: bool = True,
-                     update_last_saved_message: bool = False, leave_as_unread: bool = False) -> types.Message:
+                     update_last_saved_message: bool = False, leave_as_unread: bool = False,
+                     *, allow_replay: bool = True) -> types.Message:
         """
         Отправляет сообщение в чат.
 
@@ -879,6 +904,7 @@ class Account:
         :type update_last_saved_message: :obj:`bool`, опционально.
 
         :param leave_as_unread: оставлять ли сообщение непрочитанным при отправке?
+        :param allow_replay: разрешить ли обычную очередь Runner и транспортные повторы?
         :type leave_as_unread: :obj:`bool`, опционально
 
         :return: экземпляр отправленного сообщения.
@@ -900,7 +926,12 @@ class Account:
 
         chats_data = None if leave_as_unread else {chat_id: chat_name}
 
-        response = self.abuse_runner(chats_data=chats_data, request=request)
+        if allow_replay:
+            response = self.abuse_runner(chats_data=chats_data, request=request)
+        else:
+            # The normal runner queue uses a replay-capable batched transport.
+            response = self.runner_request(self.get_payload_data(chats_data=chats_data,request=request),
+                                           allow_replay=False)
         json_response = response.json()
         if not (resp := json_response.get("response")):
             raise exceptions.MessageNotDeliveredError(response, None, chat_id)
@@ -1607,6 +1638,7 @@ class Account:
                 order_date_text = div.find("div", {"class": "tc-date-time"}).text
                 date_text = " ".join(order_date_text.split())
                 date_text = re.sub(r"^(Сегодня|Вчера|Today|Yesterday)", lambda m: m[0].lower(), date_text)
+                precise_clock = re.search(r"\b\d{1,2}:\d{2}:([0-5]\d)$", date_text)
                 date_text = re.sub(r",?\s*(\d{1,2}:\d{2})(?::\d{2})?$", r", \1", date_text)
                 order_date = utils.parse_funpay_datetime(date_text)
                 id1, id2 = sorted([buyer_id, self.id])
@@ -1614,6 +1646,14 @@ class Account:
                 order_obj = types.OrderShortcut(order_id, description, price, currency, buyer_username, buyer_id, chat_id,
                                                 order_status, order_date, subcategory_name, subcategory, str(div),
                                                 dont_search_amount=skipped is not None)
+                stamp = div.select_one(".tc-date-time")
+                clock = stamp.select_one("time[datetime], [data-timestamp]") if stamp else None
+                order_obj.paid_at = trusted_time(div.get("data-paid-at") or (
+                    stamp.get("data-paid-at") if stamp else None))
+                order_obj.created_at = trusted_time(div.get("data-created-at") or (
+                    (clock.get("datetime") or clock.get("data-timestamp")) if clock else None))
+                if not order_obj.created_at and precise_clock:
+                    order_obj.created_at = trusted_time(order_date.replace(second=int(precise_clock[1])), naive_moscow=True)
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 if skipped is None:
                     raise
@@ -1885,11 +1925,12 @@ class Account:
         return types.ChipFields(self.id, subcategory_id, result)
 
     def save_offer(self, offer_fields: types.LotFields | types.ChipFields,
-                   locale: Literal["ru", "en", "uk"] | None = None):
+                   locale: Literal["ru", "en", "uk"] | None = None, *, allow_replay: bool = True):
         """
         Сохраняет лот на FunPay.
 
         :param offer_fields: объект с полями лота.
+        :param allow_replay: повторять ли запись на уровне транспорта при неясном результате?
         :type offer_fields: :class:`FunPayAPI.types.LotFields`
         """
         if not self.is_initiated:
@@ -1909,7 +1950,8 @@ class Account:
             id_ = offer_fields.subcategory_id
             api_method = "chips/saveOffers"
 
-        response = self.method("post", api_method, headers, fields, raise_not_200=True, locale=locale)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", api_method, headers, fields, raise_not_200=True, locale=locale, **options)
         json_response = response.json()
         errors_dict = {}
         if (errors := json_response.get("errors")) or json_response.get("error"):
@@ -1924,8 +1966,10 @@ class Account:
     def save_chip(self, chip_fields: types.ChipFields, locale: Literal["ru", "en", "uk"] | None = None):
         self.save_offer(chip_fields, locale)
 
-    def save_lot(self, lot_fields: types.LotFields, locale: Literal["ru", "en", "uk"] | None = None):
-        return self.save_offer(lot_fields, locale)
+    def save_lot(self, lot_fields: types.LotFields, locale: Literal["ru", "en", "uk"] | None = None,
+                 *, allow_replay: bool = True):
+        options = {} if allow_replay else {"allow_replay":False}
+        return self.save_offer(lot_fields, locale, **options)
 
     def delete_lot(self, lot_id: int) -> None:
         """
@@ -2354,7 +2398,10 @@ class Account:
                   "partially_refunded": enums.OrderStatuses.PARTIALLY_REFUNDED
                   }[status_str]
 
-        chat_id = order_data["chat"]["node_name"]
+        chat = order_data.get("chat") or {}
+        chat_id = chat.get("node_name") or chat.get("node_id")
+        if not chat_id:
+            chat_id = "users-{}-{}".format(*sorted((int(buyer_id), int(seller_id))))
 
         review = order_data.get("review")
 
@@ -2390,15 +2437,14 @@ class Account:
         order = types.Order(id_, status, subcategory, server, side,
                            fields, amount, price, currency, player, buyer_id, buyer_username,
                            seller_id, seller_username, chat_id, review, secrets, locale)
-        lot_candidates = {int(value) for source in (order_data, type_data)
-                          for key in ("offer_id", "lot_id")
-                          if isinstance((value := source.get(key)), (int, str))
-                          and re.fullmatch(r"[1-9][0-9]{0,17}", str(value))}
+        lot_candidates = offer_values(order_data, type_data)
         if len(lot_candidates) == 1:
-            order.lot_id = next(iter(lot_candidates))
+            order.lot_id = int(next(iter(lot_candidates)))
         elif lot_candidates:
             # Delivery code distinguishes ambiguous IDs from an absent ID.
             order.lot_id_ambiguous = True
+        order.paid_at = trusted_time(order_data.get("paid_at")) or trusted_time(order_data.get("payment_date"))
+        order.created_at = trusted_time(order_data.get("created_at")) or trusted_time(order_data.get("creation_date"))
         return order
 
     @staticmethod

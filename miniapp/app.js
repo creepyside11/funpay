@@ -57,6 +57,7 @@
   let orderFilter = "all";
   let orderBuyer = "", chatBuyer = "";
   let lotFilter = "all";
+  const deskSheets = ["order-filter-sheet","order-tools-sheet","lot-controls","plugin-filter-sheet"];
   let visiblePage = "";
   let telegramNavigation = null;
   let fetching = false;
@@ -81,6 +82,19 @@
     use.setAttribute("href", "#i-" + name);
     node.append(use);
     return node;
+  }
+
+  function deskCount(section,count) {
+    const node=byId(section+"-filter-count");
+    node.textContent=count;
+    node.hidden=!count;
+    const trigger=byId(section+"-filters-open");
+    trigger.classList.toggle("has-filters",!!count);
+    trigger.setAttribute("aria-label",count ? `Фильтры, выбрано: ${count}` : "Фильтры");
+  }
+
+  function closeDeskSheets() {
+    for (const id of deskSheets) if (byId(id).open) byId(id).close();
   }
 
   function tile(name, color) {
@@ -186,6 +200,7 @@
 
   async function editLot(lot) {
     byId("detail").close();
+    panel.removeAttribute("data-tool");
     byId("panel-title").textContent = "Лот #" + lot.id;
     const content = byId("panel-content");
     content.replaceChildren(element("p","loading","Загрузка лота…"));
@@ -513,6 +528,8 @@
     if (!can("orders")) return;
     if (!data.account) return showNotice(dataMessage([], "Подключите FunPay."));
     if (!Array.isArray(data.orders)) void loadMarketParts(["orders"]);
+    closeDeskSheets();
+    panel.removeAttribute("data-tool");
     if (!panel.open) panel.showModal();
     const version = ++panelVersion, content = byId("panel-content");
     byId("panel-title").textContent = "Статистика продаж";
@@ -571,7 +588,7 @@
 
   function newTeamOrders(key = null) {
     return {key, members:[], records:new Map(), known:new Set(), queue:new Set(), inflight:new Set(), job:null,
-      self:null, filter:"all", ready:false, loading:false, error:""};
+      self:null, filter:"all", payout:"all", ready:false, loading:false, error:""};
   }
 
   let teamOrders = newTeamOrders(), teamEdit = null;
@@ -586,7 +603,7 @@
     const visible = teamEnabled();
     byId("team-orders-tools").hidden = !visible;
     byId("team-member-names").hidden = !visible || guest;
-    byId("team-orders-filters").hidden = !visible || !state.ready || guest;
+    byId("team-filter-group").hidden = !visible || !state.ready || guest;
     byId("team-ledger-open").hidden = !visible || guest;
     byId("team-orders-caption").textContent = guest
       ? "Ваши назначения • только просмотр"
@@ -595,9 +612,8 @@
     byId("team-orders-status").textContent = status;
     byId("team-orders-status").hidden = !status;
     byId("team-orders-refresh").disabled = state.loading;
-    for (const control of byId("team-orders-filters").querySelectorAll("button")) {
-      control.setAttribute("aria-pressed", String(control.dataset.filter === state.filter));
-    }
+    setFilter("team-orders-filters",state.filter);
+    setFilter("payout-filters",state.payout);
   }
 
   async function loadTeamOrders(force = false, orderIds = null) {
@@ -646,14 +662,15 @@
   }
 
   function teamOrderMatches(order) {
-    if (!teamOrders.ready || teamOrders.filter === "all" || guest) return true;
+    if (!teamOrders.ready || guest || (teamOrders.filter==="all" && teamOrders.payout==="all")) return true;
     if (!teamOrders.known.has(String(order.id))) return false;
     const record = teamOrders.records.get(String(order.id));
-    if (teamOrders.filter === "unassigned") return record?.assignee_id == null;
-    if (record?.assignee_id == null) return false;
-    const mine = String(record.assignee_id) === teamOrders.self;
-    return teamOrders.filter === "mine" ? mine
-      : teamOrders.filter === "team" ? !mine : !record.paid;
+    const assigned = record?.assignee_id != null;
+    const mine = String(record?.assignee_id) === teamOrders.self;
+    const sameAssignee = teamOrders.filter==="all" || (teamOrders.filter==="unassigned" && !assigned)
+      || (teamOrders.filter==="mine" && assigned && mine) || (teamOrders.filter==="team" && assigned && !mine);
+    return sameAssignee && (teamOrders.payout==="all" ||
+      (assigned && Boolean(record.paid)===(teamOrders.payout==="paid")));
   }
 
   function teamOrderRow(order) {
@@ -666,17 +683,20 @@
     row.dataset.teamOrderId = String(order.id);
     const mine = assigned && String(record.assignee_id) === teamOrders.self;
     const assignee = assigned ? (mine ? "Я" : record.assignee_name || "Участник") : "Без исполнителя";
-    const person = element("span", "team-order-person", guest && mine ? "Назначено вам" : assignee);
+    const nameGroup = element("div","desk-assignment");
+    const person = element("span", "team-order-person" + (assigned ? "" : " is-unassigned"), guest && mine ? "Назначено вам" : assignee);
+    person.prepend(icon("user"));
     if (!guest && assigned) person.title = "Исполнитель: " + assignee;
-    meta.append(person);
+    nameGroup.append(person);meta.append(nameGroup);
     if (assigned) {
       const payout = element("span", "team-order-state " + (record.paid ? "is-paid" : "is-unpaid"),
         record.paid ? "Выплата отмечена" : "Без отметки выплаты");
       if (record.paid_at) payout.title = "Отмечено " + dateLabel(record.paid_at, formatDate);
-      meta.append(payout);
+      nameGroup.append(payout);
     }
     if (!guest) {
-      const edit = element("button", "team-edit-button", assigned ? "Изменить" : "Назначить");
+      const edit = element("button", "team-edit-button", "Изменить");
+      edit.prepend(icon("pencil"));
       edit.type = "button";
       edit.setAttribute("aria-label", `Изменить назначение заказа #${order.id}`);
       edit.setAttribute("aria-haspopup", "dialog");
@@ -790,9 +810,17 @@
     const isConfirmation = orderFilter === "confirmation" && !guest;
     byId("confirmation-filter").hidden = guest;
     byId("confirmation-tip").hidden = !isConfirmation;
+    const active = [[orderFilter,"order-filters"],[teamOrders.filter,"team-orders-filters"],
+      [teamOrders.payout,"payout-filters"]].flatMap(([key,id])=>key==="all" ? [] :
+      [byId(id).querySelector('button[aria-pressed="true"]')?.textContent.trim()].filter(Boolean));
+    deskCount("order",active.length);
+    const summary=byId("order-filter-summary");summary.hidden=!active.length;
+    summary.textContent=active.join(" · ");
     const more = byId("more-orders"), list = byId("orders-list");
     if (isConfirmation) {
       const state = confirmationList, orders = state.orders.filter(order => orderMatches(order) && teamOrderMatches(order));
+      byId("order-sheet-result").textContent=state.loading ? "Загрузка…" : state.error
+        ? "Список загружен не полностью" : "Показано: "+orders.length+" из "+state.orders.length;
       const empty = state.error || (state.loading ? "Загрузка…" : state.cursor
         ? "На загруженной странице таких заказов нет." : "Заказы старше 48 часов без подтверждения не найдены.");
       renderRows(list, orders, teamOrderRow, empty);
@@ -805,8 +833,10 @@
       return;
     }
     const orders = (data.orders || []).filter(order => orderMatches(order) && teamOrderMatches(order));
+    byId("order-sheet-result").textContent=Array.isArray(data.orders)
+      ? "Показано: "+orders.length+" из "+data.orders.length : "";
     const empty = orderBuyer ? "На загруженных страницах заказов этого покупателя не найдено."
-      : teamOrders.ready && teamOrders.filter !== "all"
+      : teamOrders.ready && (teamOrders.filter !== "all" || teamOrders.payout !== "all")
       ? "На загруженных страницах таких заказов нет." : "Заказы не найдены";
     renderRows(list, orders, teamOrderRow, dataMessage(data.orders, empty));
     more.hidden=!data.next_cursor; more.disabled=!!paging; more.textContent="Загрузить ещё";
@@ -821,8 +851,9 @@
   }
   function resetLotFilters() {
     lotFilter="all"; setFilter("lot-filters","all");
-    byId("lot-search").value=byId("lot-category").value="";
+    byId("lot-category").value="";
     byId("lot-sort").value="source";
+    byId("lot-auto-only").checked=false;
   }
   function drawLots() {
     const original = Array.isArray(data.lots) ? data.lots : null;
@@ -835,19 +866,24 @@
       if (choices.includes(keep)) category.value=keep;
     }
     const query = byId("lot-search").value.trim().toLocaleLowerCase("ru").replace(/^#/, "");
+    const auto=byId("lot-auto-only").checked;
     const lots = (original || []).filter((lot) => (!category.value || lot.category===category.value)
-      && (lotFilter!=="auto" || lot.auto) && (lotFilter!=="low" || (stockOf(lot)>0 && stockOf(lot)<=3))
+      && (!auto || lot.auto) && (lotFilter!=="low" || (stockOf(lot)>0 && stockOf(lot)<=3))
       && (lotFilter!=="empty" || stockOf(lot)===0)
+      && (lotFilter!=="unknown" || stockOf(lot)===null)
       && [lot.title, lot.id, lot.category, lot.section].some((value) =>
         String(value ?? "").toLocaleLowerCase("ru").includes(query)));
     if (sort==="stock") lots.sort((a,b)=>(stockOf(a) ?? Infinity)-(stockOf(b) ?? Infinity));
     if (sort==="name") lots.sort((a,b)=>lotTitles.compare(a.title || "",b.title || ""));
-    const filtered=Boolean(query || category.value || lotFilter!=="all" || sort!=="source");
+    const count=[Boolean(category.value),lotFilter!=="all",sort!=="source",auto].filter(Boolean).length;
+    const filtered=Boolean(query || count);
     byId("lot-result").textContent=original ? "Показано: "+lots.length+" из "+original.length : "";
-    byId("lot-reset").hidden=!filtered;
-    byId("lot-controls").hidden=original?.length===0;
+    byId("lot-sheet-result").textContent=byId("lot-result").textContent;
+    deskCount("lot",count);
+    byId("lot-reset").disabled=!count;
+    byId("lot-filters-open").disabled=original?.length===0 && !count;
     renderRows(byId("lots-list"), lots, lotCard, dataMessage(data.lots, filtered && original?.length
-      ? "Подходящих лотов нет. Измените условия или сбросьте фильтры." : "Лоты не найдены"));
+      ? "Подходящих лотов нет. Измените поиск или фильтры." : "Лоты не найдены"));
   }
 
   function renderRows(container, items, builder, message) {
@@ -953,6 +989,7 @@
     publicProfiles.close();
     photoViewer.close();
     ledger.close();
+    closeDeskSheets();
     teamOrders = newTeamOrders();
     teamEdit = null;
     if (teamEditor.open) teamEditor.close();
@@ -973,8 +1010,11 @@
       "panel-title","activity-detail","feedback","photo-info"]) byId(id).replaceChildren();
     for (const id of ["order-search","lot-search","chat-search","plugin-search","reply"]) byId(id).value="";
     lotCategorySource=null; byId("lot-category").replaceChildren(new Option("Все категории",""));
-    byId("lot-sort").value="source"; byId("lot-controls").open=false;
-    byId("lot-result").textContent=""; byId("lot-reset").hidden=true;
+    resetLotFilters();
+    for (const id of ["lot-result","lot-sheet-result","plugin-results","plugin-sheet-result",
+      "order-filter-summary","order-sheet-result","team-orders-status"]) byId(id).textContent="";
+    byId("order-filter-summary").hidden=true;
+    for (const id of ["order","lot","plugin"]) deskCount(id,0);
     for (const id of ["order-buyer-filter","chat-buyer-filter"]) paintBuyerScope(id,"");
     for (const id of ["inbox-total","inbox-unread","inbox-drafts"]) byId(id).textContent="0";
     for (const id of ["activity-count","activity-today"]) byId(id).textContent="—";
@@ -982,7 +1022,7 @@
     byId("access-account-name").textContent="FunPay";
     for (const tab of ["access-active-tab","access-invited-tab"]) byId(tab).querySelector("b").textContent="0";
     activityDay=null; orderFilter=lotFilter=chatFilter=pluginFilter="all"; byId("plugin-state").value="all";
-    for(const id of ["order-filters","lot-filters","chat-filters","plugin-filters"]) setFilter(id,"all");
+    for(const id of ["order-filters","team-orders-filters","payout-filters","lot-filters","chat-filters","plugin-filters"]) setFilter(id,"all");
   }
 
   function button(label, fn, css = "button button-secondary") {
@@ -1084,6 +1124,9 @@
     const query = byId("plugin-search").value.trim().toLocaleLowerCase("ru");
     const status = byId("plugin-state"), pinnedTab = byId("plugin-filters").querySelector('[data-filter="pinned"]');
     status.closest("label").hidden = pluginFilter === "catalog";
+    const filterCount=Number(pluginFilter!=="all")+Number(pluginFilter!=="catalog"&&status.value!=="all");
+    deskCount("plugin",filterCount);
+    byId("plugin-filter-reset").disabled=!filterCount;
     pinnedTab.disabled = !pinsAvailable;
     byId("plugin-pin-note").hidden = pinsAvailable;
     const items = plugins.filter(p => (pluginFilter === "all" || (pluginFilter === "pinned" ? p.installed && p.pinned
@@ -1092,6 +1135,7 @@
       && (!query || [p.name,p.description].join(" ").toLocaleLowerCase("ru").includes(query)));
     items.sort((a,b) => Number(!!b.pinned)-Number(!!a.pinned) || Number(b.installed)-Number(a.installed));
     byId("plugin-results").textContent = "Показано: " + items.length;
+    byId("plugin-sheet-result").textContent = "Показано: "+items.length+" из "+plugins.length;
     const list = byId("plugin-list");
     if (!items.length) {
       const empty = element("div","plugin-empty");
@@ -1110,7 +1154,10 @@
       card.dataset.pluginId = p.uuid;
       const head = element("div", "plugin-card-head"), label = element("div","plugin-label");
       label.append(element("h2", "", p.name), element("span","plugin-version","Версия " + p.version));
-      head.append(tile("plug", p.installed ? "violet" : "blue"), label);
+      const kind=({"statusplugin":["pulse","desk-status-icon"],"status":["pulse","desk-status-icon"],
+        "callseller":["phone","desk-phone-icon"],"autosmm":["trend","desk-smm-icon"],
+        "aiassistant":["zap","violet"],"autolotsplugin":["box","blue"]})[String(p.name).toLowerCase().replace(/[^a-z0-9]/g,"")];
+      head.append(tile(...(kind || ["plug",p.installed ? "violet" : "blue"])), label);
       if (p.installed && pinsAvailable) {
         const pin = button("", () => changePlugin(p, "pin"), "plugin-pin");
         pin.append(icon("pin")); pin.title = (p.pinned ? "Открепить " : "Закрепить ") + p.name;
@@ -1569,6 +1616,7 @@
     if (guest && !((start.tool === "fp_lot_create" && can("publish_lots"))
       || (start.tool === "order" && can("orders")))) return;
     byId("panel-title").textContent = title;
+    panel.dataset.tool=start.tool;
     if (!panel.open) panel.showModal();
     panel.removeAttribute("aria-busy");
     const version = ++panelVersion;
@@ -1695,7 +1743,7 @@
   function showBuyerPage(page, name) {
     if (!data.account || !can(page) || !normalizedBuyer(name)) return;
     if (page === "orders") {
-      orderBuyer = name; orderFilter = teamOrders.filter = "all";
+      orderBuyer = name; orderFilter = teamOrders.filter = teamOrders.payout = "all";
       byId("order-search").value = "";
       setFilter("order-filters","all"); drawOrders();
     } else {
@@ -2364,15 +2412,20 @@
         demoMessages.set(String(i), messages);
         return {id:String(i),name,text,unread:i%2===0,time:i === 0 ? "14:18" : "14:05"};
       });
-      plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin"].map((name,i) => ({
-        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.4.0","1.0.0","1.0.0"][i],
-        description:["Помощник покупателям выбранных лотов","Автоматические SMM-заказы","Ответ на команду #status","Массовое управление лотами"][i]
+      plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin","CallSeller"].map((name,i) => ({
+        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.5.0","1.0.0","1.0.0","1.0.0"][i],
+        description:["Помощник покупателям выбранных лотов","Автоматические SMM-заказы","Ответ на команду #status","Массовое управление лотами","Вызов продавца из диалога"][i]
       }));
     }
     byId("access-invite").onclick = openInviteComposer;
     byId("access-active-tab").onclick = () => { accessTab = "active"; drawAccess(); };
     byId("access-invited-tab").onclick = () => { accessTab = "invited"; drawAccess(); };
-    byId("team-member-names").onclick = () => { accessTab = "active"; };
+    byId("team-member-names").onclick = () => { closeDeskSheets(); accessTab = "active"; };
+    for (const [trigger,id] of [["order-filters-open","order-filter-sheet"],["order-tools-open","order-tools-sheet"],
+      ["lot-filters-open","lot-controls"],["plugin-filters-open","plugin-filter-sheet"]]) {
+      byId(trigger).onclick=()=>{ const s=byId(id);if (!s.open) s.showModal(); };
+      byId(id).querySelectorAll("[data-desk-close]").forEach(node=>node.onclick=()=>byId(id).close());
+    }
     byId("invite-sheet-close").onclick = () => inviteSheet.close();
     inviteSheet.onclose = () => inviteBody.replaceChildren();
     byId("shared-raise").onclick = async () => {
@@ -2390,8 +2443,16 @@
       return loadMore().catch(e => showNotice(e.message));
     };
     byId("team-orders-refresh").onclick = () => void loadTeamOrders(true);
-    byId("team-ledger-open").onclick = () => ledger.open();
+    byId("team-ledger-open").onclick = () => { closeDeskSheets(); ledger.open(); };
     bindFilter("team-orders-filters", value => { teamOrders.filter = value; drawOrders(); });
+    bindFilter("payout-filters", value => { teamOrders.payout = value; drawOrders(); });
+    byId("order-filter-reset").onclick=()=>{
+      orderFilter=teamOrders.filter=teamOrders.payout="all";
+      setFilter("order-filters","all");drawOrders();
+    };
+    byId("plugin-filter-reset").onclick=()=>{
+      pluginFilter="all";byId("plugin-state").value="all";setFilter("plugin-filters","all");drawPlugins();
+    };
     byId("team-order-close").onclick = () => teamEditor.close();
     teamEditor.onclose = () => {
       teamEdit = null;
@@ -2406,6 +2467,7 @@
     panel.onclose = async () => {
       if (panel.open) return;
       panelVersion++;
+      panel.removeAttribute("data-tool");
       byId("panel-content").replaceChildren();
       if (!guest && !demo && data.account && visiblePage==="plugins") { await loadList(true); return; }
       if (guest || demo || !data.account || visiblePage !== "bot") return;
@@ -2752,6 +2814,7 @@
     if (confirmationSheet.open) confirmationSheet.close();
     if (teamEditor.open) teamEditor.close();
     ledger.close();
+    closeDeskSheets();
     if (page === "orders") void loadTeamOrders(true);
     paintPage(page);
     if (!installingSnapshot) {
@@ -2835,8 +2898,8 @@
     if (value === "confirmation") void loadConfirmations(false,true);
   });
   bindFilter("lot-filters", (value) => { lotFilter = value; drawLots(); });
-  byId("lot-category").onchange=byId("lot-sort").onchange=drawLots;
-  byId("lot-reset").onclick=()=>{resetLotFilters();drawLots();byId("lot-search").focus();};
+  byId("lot-category").onchange=byId("lot-sort").onchange=byId("lot-auto-only").onchange=drawLots;
+  byId("lot-reset").onclick=()=>{resetLotFilters();drawLots();byId("lot-controls").querySelector("[data-desk-close]").focus();};
   byId("refresh").addEventListener("click", refresh);
   byId("return-to-bot").addEventListener("click", () => telegram?.close());
   if (telegram?.initData && !demo) {

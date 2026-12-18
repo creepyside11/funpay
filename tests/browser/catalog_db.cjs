@@ -39,7 +39,14 @@ test("all bundled plugins register actionable Mini App settings on the productio
 
 test("AutoSMM's own bound publication fulfills exactly once on the real SQL schema", {timeout:60000},async t=>{
   const result=await runFixture(t,"autosmm_delivery_fixture.py","verified");
-  assert.equal(result.deliveries,2);
+  assert.equal(result.deliveries,4);
   assert.ok(result.messages>=5);
   assert.ok(result.owner_notices>=2);
+});
+
+test("the actual bot runner, plugin installation and FunPay parsers deliver only newly paid views", {timeout:60000},async t=>{
+  const result=await runFixture(t,"autosmm_runtime_fixture.py","runtime");
+  assert.equal(result.submissions,2);
+  assert.ok(result.sent>=4);
+  assert.equal(result.history,false);
 });
