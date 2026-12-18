@@ -7,9 +7,11 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="/miniapp/brand.svg?v=monogram-1">
   <title>FunPay · Кабинет продавца</title>
-  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=7">
+  <link rel="stylesheet" href="/miniapp/app.css"><link rel="stylesheet" href="/miniapp/cabinet.css?v=8">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script defer src="/miniapp/app.js?v=dashboard-9"></script>
+  <link rel="stylesheet" href="/miniapp/profiles.css?v=1">
+  <script defer src="/miniapp/profiles.js?v=1"></script>
+  <script defer src="/miniapp/app.js?v=dashboard-chat-profile-1"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -156,10 +158,10 @@
 
       <section id="chats" class="screen" hidden>
         <div class="page-head"><div><h1>Чаты</h1><p id="chat-count">Диалоги FunPay</p></div><span class="tile-icon blue"><svg class="icon"><use href="#i-chat"/></svg></span></div>
-        <article class="panel">
-          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="chat-search" type="search" placeholder="Имя или последнее сообщение" aria-label="Поиск чатов"></label>
+        <article class="panel inbox-panel">
+          <label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="chat-search" type="search" placeholder="Поиск по чатам" maxlength="160" autocomplete="off" aria-label="Поиск чатов"></label>
           <div class="filters" id="chat-filters"><button data-filter="all" aria-pressed="true">Все</button><button data-filter="unread" aria-pressed="false">Непрочитанные</button></div>
-          <div class="list" id="chat-list"></div>
+          <div class="list" id="chat-list" aria-busy="false"></div>
         </article>
       </section>
       <section id="plugins" class="screen" hidden>
@@ -175,7 +177,8 @@
             <span class="tile-icon amber"><svg class="icon"><use href="#i-wallet"/></svg></span>
             <h2 id="profile-name">FunPay</h2><p id="profile-status">Загрузка подключения</p>
             <select id="accounts" aria-label="Выбрать аккаунт" hidden></select>
-            <a id="profile-link" class="button button-secondary" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Профиль FunPay <svg class="icon"><use href="#i-up"/></svg></a>
+            <button type="button" id="open-own-profile" class="button button-primary" hidden>Мой профиль FunPay <svg class="icon"><use href="#i-arrow"/></svg></button>
+            <a id="profile-link" class="button button-secondary" href="https://funpay.com/" target="_blank" rel="noopener noreferrer">Открыть на сайте <svg class="icon"><use href="#i-up"/></svg></a>
             <a href="#access" id="access-control" class="button button-secondary" hidden><svg class="icon"><use href="#i-shield"/></svg> Доступ к аккаунту</a>
             <button type="button" id="return-to-bot" class="button button-secondary" hidden>Вернуться в бот <svg class="icon"><use href="#i-arrow"/></svg></button>
           </article>
@@ -253,7 +256,7 @@
   </dialog>
   <dialog id="thread" class="detail" aria-labelledby="thread-name">
     <div class="panel-head"><h2 id="thread-name"></h2><button class="icon-button" id="thread-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></div>
-    <div id="timeline"><button id="older" class="button button-secondary" hidden>Загрузить ещё</button><div id="messages"></div></div>
+    <div id="timeline"><button id="older" type="button" class="button button-secondary" hidden>Ранние сообщения</button><div id="messages" role="log" aria-live="off"></div></div>
     <p id="chat-error" role="alert" hidden></p>
     <div id="quick-toolbar" class="quick-toolbar" hidden>
       <button type="button" class="quick-open" id="quick-open"><svg class="icon"><use href="#i-zap"/></svg> Шаблоны</button>
@@ -263,7 +266,7 @@
       <input type="file" id="photo" hidden accept="image/png,image/jpeg">
       <button class="icon-button" type="button" id="attach" aria-label="Прикрепить фото"><svg class="icon"><use href="#i-photo"/></svg></button>
       <textarea rows="1" id="reply" placeholder="Сообщение" aria-label="Ответ" maxlength="4000"></textarea>
-      <button class="icon-button" aria-label="Отправить"><svg class="icon"><use href="#i-arrow"/></svg></button>
+      <button class="icon-button" type="submit" aria-label="Отправить"><svg class="icon"><use href="#i-arrow"/></svg></button>
     </form>
   </dialog>
   <dialog id="quick-sheet" class="detail invite-sheet quick-sheet" aria-labelledby="quick-title">
@@ -273,6 +276,13 @@
       <button type="button" class="icon-button" id="quick-close" aria-label="Закрыть шаблоны"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
     <div id="quick-body"></div>
+  </dialog>
+  <dialog id="public-profile" aria-labelledby="public-profile-title">
+    <div class="public-profile-bar">
+      <button id="public-profile-close" class="icon-button" type="button" aria-label="Вернуться назад"><svg class="icon"><use href="#i-x"/></svg></button>
+      <h2 id="public-profile-title">Профиль FunPay</h2>
+    </div>
+    <div id="public-profile-content"></div>
   </dialog>
 </body>
 </html>

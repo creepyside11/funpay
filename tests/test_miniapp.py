@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from bot import AUTO_SMM_PLUGIN_UUID, STATUS_PLUGIN_UUID, RuntimeManager, SecretBox
@@ -700,3 +701,124 @@ def test_confirmation_draft_rechecks_owner_status_and_age_without_sending():
         assert (await submit({"operation":"check","order":"/orders/Test#x"})).status == 400
         assert (await submit({"operation":"list"},owner=77)).status == 409
     asyncio.run(verify())
+
+
+def test_plugin_menu_renders_only_safe_links_and_nonsecret_copy_actions():
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
+    from bot import LIS_SKINS_PLUGIN_UUID
+    from miniapp_controls import Flow, PanelBot
+
+    async def run():
+        dash, rt = dashboard()
+        flow = Flow(rt, FSMContext(MemoryStorage(), StorageKey(1, 13, 13)))
+        flow.plugin = flow.selected_plugin = NS(uuid=LIS_SKINS_PLUGIN_UUID)
+        panel = PanelBot(13, flow)
+        url = "https://funpay.bothost.tech/cs2/public-slug"
+        try:
+            await panel.send_message(13, "Shop", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Shop", url=url),
+                 InlineKeyboardButton(text="Copy", copy_text=CopyTextButton(text=url))],
+                [InlineKeyboardButton(text="History", url="https://funpay.com/orders/DEMO1234/"),
+                 InlineKeyboardButton(text="Close", callback_data="lis:home")],
+                [InlineKeyboardButton(text="Not allowed", url="https://funpay.com/orders/DEMO1234/?debug=private"),
+                 InlineKeyboardButton(text="Not copyable", copy_text=CopyTextButton(text="SESSION_SECRET")),
+                 InlineKeyboardButton(text="Not allowed either", url="https://funpay.com.evil.example/orders/DEMO1234/")],
+            ]))
+            assert panel.blocks == [{"text": "Shop", "rows": [
+                [{"label": "Shop", "href": url}, {"label": "Copy", "copy": url}],
+                [{"label": "History", "href": "https://funpay.com/orders/DEMO1234/"}, {"label": "Close", "id": 0}],
+            ]}]
+            assert flow.buttons == ["lis:home"]
+        finally:
+            await panel.session.close()
+    asyncio.run(run())
+
+
+def test_plugin_telegram_entry_uses_only_installed_owner_plugin_and_current_runtime(tmp_path):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from miniapp_controls import Flow, PanelBot
+
+    async def run():
+        dash, rt = dashboard()
+        dash.manager.bot.me = AsyncMock(return_value=NS(username="FunFixtureBot"))
+        dash.manager.plugins.root = tmp_path
+        active = await dash.manager.plugins.load_runtime(13, rt)
+        active.plugins[STATUS_PLUGIN_UUID] = NS(uuid=STATUS_PLUGIN_UUID, name="FixturePlugin", enabled=True,
+                                               telethon_enabled=False, settings_page=True, hooks={},
+                                               credits="Owner", version="1", description="Fixture")
+        dash.db.get_plugin.return_value = None
+        dash.db.get_catalog_plugin.return_value = None
+
+        async def route(path, uid=13, **body):
+            req = make_mocked_request("POST", "/miniapp/api/" + path,
+                                      headers={"Authorization": "tma " + signed(dash.secret, uid)},
+                                      match_info={"action": path})
+            req.json = AsyncMock(return_value=dict(account="9", **body))
+            return await dash.api(req)
+
+        link = "https://t.me/FunFixtureBot?start=fplug_info_" + STATUS_PLUGIN_UUID
+        response = await route("plugin", uuid=STATUS_PLUGIN_UUID, **{"action": "telegram"})
+        assert response.status == 200 and json.loads(response.text) == {"telegram": link}
+        assert (await route("plugin", uid=70, uuid=STATUS_PLUGIN_UUID, **{"action": "telegram"})).status == 409
+        assert (await route("plugin", uuid="not-installed", **{"action": "telegram"})).status == 400
+        panel = PanelBot(13, Flow(rt, FSMContext(MemoryStorage(), StorageKey(1, 13, 13))))
+        try:
+            msg = panel.message("/start " + link.split("start=", 1)[1])
+            await dash.controls.router.propagate_event("message", msg, state=panel.flow.context, bot=panel)
+            assert "FixturePlugin" in panel.blocks[0]["text"]
+        finally:
+            await panel.session.close()
+        active.adapter.runtime = NS()
+        assert (await route("plugin", uuid=STATUS_PLUGIN_UUID, **{"action": "telegram"})).status == 400
+    asyncio.run(run())
+
+
+def test_profile_api_scopes_buyer_to_chat_and_own_profile_to_owner(monkeypatch):
+    import miniapp_profiles
+
+    async def run():
+        dash, owner = dashboard()
+        guest_id = 70
+        ident = "a" * 24
+        access = dict(id=ident, account_id=9, owner_id=13, label="Shared shop", permissions=["chats"])
+        async def grant(db, uid, key):
+            return access.copy() if (uid, key) == (guest_id, ident) else None
+        monkeypatch.setattr("miniapp_server.sharing.grant", grant)
+
+        buyer = '<div class="chat-header"><div class="media-user-name"><a href="/users/98/">Buyer</a></div></div>'
+        owner.account.get_chat.return_value = NS(html=buyer)
+        read = Mock(side_effect=lambda user_id, cursor: {"reviews": [], "next_cursor": None} if cursor else
+                    {"profile": {"id": str(user_id), "next_cursor": "safe-cursor"}})
+        monkeypatch.setattr(miniapp_profiles, "read_profile", read)
+
+        async def post(*, guest=False, signed_in=True, account="9", **body):
+            req = make_mocked_request("POST", "/miniapp/api/" + ("shared/" if guest else "") + "profile",
+                                      headers={"Authorization": "tma " + signed(dash.secret, guest_id if guest else 13)}
+                                      if signed_in else {},
+                                      match_info={"action": "profile"})
+            req.json = AsyncMock(return_value=dict(body, guest=ident, account=account))
+            return await (dash.shared_api(req) if guest else dash.api(req))
+
+        with pytest.raises(web.HTTPUnauthorized):
+            await post(signed_in=False)
+        assert (await post(account="88")).status == 409
+        assert (await post(guest=True)).status == 403
+        assert (await post(chat="777")).status == 400
+        read.assert_not_called()
+        p = json.loads((await post(chat="91", profile="999")).text)["profile"]
+        assert p["id"] == "98" and p["next_cursor"].startswith("safe-cursor.")
+        read.assert_called_once_with(98, None)
+        assert (await post(cursor=p["next_cursor"])).status == 400
+        assert (await post(chat="91", cursor=p["next_cursor"])).status == 200
+        assert read.call_args.args == (98, "safe-cursor")
+        assert (await post(guest=True, chat="91")).status == 200
+        access["permissions"] = []
+        assert (await post(guest=True, chat="91")).status == 403
+        me = json.loads((await post(profile="999")).text)["profile"]
+        assert me["id"] == "8"
+    asyncio.run(run())

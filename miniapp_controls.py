@@ -15,6 +15,8 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message
 
+from urllib.parse import urlsplit
+
 import bot
 
 # Only these entry points can be requested directly. Follow-up callbacks never
@@ -48,6 +50,20 @@ def plain(value: str) -> str:
     return html.unescape(re.sub(r"</?(?:b|i|u|s|a|code|pre|blockquote|tg-spoiler)(?: [^>]*)?>", "", value))
 
 
+def plugin_public_link(value):
+    """Expose only known public destinations, not credentials or arbitrary copy text."""
+    if not isinstance(value, str) or not re.fullmatch(r"https://[a-z0-9.]+/[^\s]+", value):
+        return None
+    url = urlsplit(value)
+    if url.query or url.fragment:
+        return None
+    if url.netloc == "funpay.com" and re.fullmatch(r"/orders/[A-Za-z0-9_-]{4,40}/?", url.path):
+        return value
+    if url.netloc == "funpay.bothost.tech" and re.fullmatch(r"/cs2/[A-Za-z0-9_-]{8,80}/?", url.path):
+        return value
+    return None
+
+
 @dataclass
 class Flow:
     runtime: Any
@@ -61,6 +77,8 @@ class Flow:
     expires: float = 0
     delegation: tuple[str, frozenset[str]] | None = None
     delivery_lots: list[Any] | None = None
+    telegram_url: str | None = None
+    telethon_url: str | None = None
 
 
 def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
@@ -72,6 +90,8 @@ def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
     if isinstance(pending, (tuple, list)):
         pending = pending[0] if pending else None
     key = str(pending or "").lower()
+    if key == "private_channel_prefix":
+        return "channel_prefix"
     if key in {"token", "key", "password", "secret"} or key.endswith(("_token", "_token_enc", "_api_key", "_password")):
         return "secret"
     text = "\n".join(block.get("text", "") for block in blocks)
@@ -110,6 +130,20 @@ class PanelBot(Bot):
             row = []
             for button in line:
                 key = button.callback_data
+                selected = self.flow.selected_plugin
+                if selected and not self.flow.delegation:
+                    if key and key.startswith("plugin_telethon:"):
+                        if key == f"plugin_telethon:{selected.uuid}" and self.flow.telethon_url:
+                            row.append({"label": button.text, "telegram": self.flow.telethon_url})
+                        continue
+                    if url := plugin_public_link(button.url):
+                        row.append({"label": button.text, "href": url})
+                        continue
+                    copied = getattr(button, "copy_text", None)
+                    value = plugin_public_link(copied.text) if copied else None
+                    if value and selected.uuid == bot.LIS_SKINS_PLUGIN_UUID and value.startswith("https://funpay.bothost.tech/cs2/"):
+                        row.append({"label": button.text, "copy": value})
+                        continue
                 if not key or (self.flow.delegation and not guest_callback(self.flow.delegation[1], key)):
                     continue
                 if self.flow.plugin is None and not (
@@ -159,16 +193,36 @@ class Controls:
                                               if spec.uuid not in installed)]
         ]
 
+    async def telegram_links(self, plugin):
+        """Generate first-party links to the existing owner-checked bot menus."""
+        try:
+            username = (await self.manager.bot.me()).username
+        except Exception:
+            return {}
+        if not isinstance(username, str) or not re.fullmatch(r"[a-zA-Z0-9_]{5,32}", username):
+            return {}
+        if not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", plugin.uuid):
+            return {}
+        base = f"https://t.me/{username}?start=fplug_"
+        return {"telegram": base + "info_" + plugin.uuid, **(
+            {"telethon": base + "telethon_" + plugin.uuid} if plugin.telethon_enabled else {}
+        )}
+
     async def manage(self, uid, runtime, body):
         uuid = body.get("uuid")
         if not isinstance(uuid, str):
             raise ControlError("Плагин не выбран.")
         manager = self.manager.plugins
         active = manager.runtimes.get(uid)
-        if not active:
-            raise ControlError("Плагины ещё загружаются. Обновите список.")
+        if not active or active.adapter.runtime is not runtime:
+            raise ControlError("Плагины ещё загружаются для выбранного аккаунта. Обновите список.")
         plugin = active.plugins.get(uuid)
         action = body.get("action")
+        if action == "telegram" and plugin:
+            result = await self.telegram_links(plugin)
+            if not result:
+                raise ControlError("Ссылка недоступна. Откройте плагин в меню бота.")
+            return result
         if action == "install" and not plugin and uuid in bot.READY_PLUGIN_BY_UUID:
             spec = bot.READY_PLUGIN_BY_UUID[uuid]
             source = await asyncio.to_thread(bot.ready_plugin_source, spec)
@@ -207,8 +261,12 @@ class Controls:
             if tool == "plugin":
                 uuid = body.get("uuid")
                 plugin = active.plugins.get(uuid) if active and isinstance(uuid, str) else None
+                if not active or active.adapter.runtime is not runtime:
+                    raise ControlError("Плагины ещё загружаются для выбранного аккаунта. Обновите список.")
                 if not plugin or not plugin.enabled or not plugin.settings_page:
                     raise ControlError("Сначала включите плагин.")
+                links = await self.telegram_links(plugin)
+                flow.telegram_url, flow.telethon_url = links.get("telegram"), links.get("telethon")
                 flow.selected_plugin = plugin
                 key = bot.plugin_settings_callback_data(plugin)
                 if key.startswith("47:"):
@@ -227,7 +285,7 @@ class Controls:
                     or flow.delegation != delegation):
                 raise ControlError("Меню устарело. Откройте его заново.")
             selected = flow.selected_plugin
-            if selected and (not active or active.plugins.get(selected.uuid) is not selected
+            if selected and (not active or active.adapter.runtime is not runtime or active.plugins.get(selected.uuid) is not selected
                              or not selected.enabled):
                 raise ControlError("Плагин изменился.")
             index = body.get("button")
@@ -272,6 +330,10 @@ class Controls:
                 raise ControlError("Лот больше не доступен в выбранном аккаунте.")
             if self.manager.get(uid) is not runtime:
                 raise ControlError("Аккаунт изменился. Откройте настройки заново.")
+        selected = flow.selected_plugin
+        if selected and (self.manager.plugins.runtimes.get(uid) is not active
+                         or self.manager.get(uid) is not runtime or not selected.enabled):
+            raise ControlError("Аккаунт или плагин изменился. Откройте настройки заново.")
         panel = PanelBot(uid, flow)
         try:
             event = panel.message(text) if text is not None else panel.callback(key)
@@ -319,4 +381,10 @@ class Controls:
                   "step": flow.token, "prompt": flow.prompt, "input_kind": input_kind}
         if input_value is not None:
             result["input_value"] = input_value
+        if flow.selected_plugin and not panel.blocks and not panel.alerts and not flow.prompt:
+            result["plugin_no_result"] = True
+        if flow.telegram_url:
+            result["telegram"] = flow.telegram_url
+        if flow.telethon_url:
+            result["telethon"] = flow.telethon_url
         return result

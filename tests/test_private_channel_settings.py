@@ -140,11 +140,15 @@ def test_cardinal_panel_and_telegram_have_separate_settings_drafts():
         facade.current_plugin_uuid = None
         flow = Flow(plugin.cardinal.runtime, FSMContext(MemoryStorage(), StorageKey(1, 42, 42)))
         flow.plugin = NS(uuid=UUID, module=module)
+        flow.selected_plugin = flow.plugin
+        flow.telethon_url = f"https://t.me/FunFixtureBot?start=fplug_telethon_{UUID}"
         panel = PanelBot(42, flow)
         try:
             assert await asyncio.to_thread(facade.dispatch_panel, flow.plugin, panel,
                                            panel.callback(settings.prefix + "s:0"), flow.draft, False)
             assert all(not key.startswith("plugin_telethon:") for key in flow.buttons)
+            assert any(item.get("telegram") == flow.telethon_url
+                       for row in panel.blocks[-1]["rows"] for item in row)
             panel.blocks.clear()
             assert await asyncio.to_thread(facade.dispatch_panel, flow.plugin, panel,
                                            panel.callback(settings.prefix + "prefix"), flow.draft, False)

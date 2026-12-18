@@ -138,15 +138,15 @@ class ChannelSettings:
         selected = self._id(self._call("config").get("session_id"))
         page, subset = self._page(records, page)
         rows = [[(("✓ " if self._id(row["id"]) == selected else "") +
-                  self._session_label(row, page * PAGE_SIZE + index), f"use:{self._id(row['id'])}")]
+                  self._session_label(row, page * PAGE_SIZE + index) +
+                  (" · в сети" if row.get("connected") is True else " · не в сети") +
+                  (" · 2FA ✓" if row.get("password_ready") is True else ""), f"use:{self._id(row['id'])}")]
                 for index, row in enumerate(subset)]
         nav = self._pages(page, len(records), "s")
         if nav:
             rows.append(nav)
-        # Core Telethon callbacks are executable in Telegram only. Returning
-        # them to the Mini App would dispatch them to the wrong handler.
-        if getattr(getattr(self.bot, "_local", None), "panel", None) is None:
-            rows.append([("Подключить сессию в Telethon", f"!plugin_telethon:{self.plugin.uuid}")])
+        # In a Mini App this callback becomes an owner-checked Telegram link.
+        rows.append([("Подключить сессию в Telethon", f"!plugin_telethon:{self.plugin.uuid}")])
         rows.append([("К настройкам", "0")])
         self._send(
             "Выберите уже привязанную сессию этого плагина. " + (
@@ -242,7 +242,8 @@ class ChannelSettings:
             elif command == "use" and (number := self._id(value)):
                 if not any(self._id(row.get("id")) == number for row in self._live_sessions()):
                     raise SettingsInputError("Сессия больше не доступна. Откройте список заново.")
-                self._call("set_session", number)
+                if number != self._id(self._call("config").get("session_id")):
+                    self._call("set_session", number)
                 self.show()
             elif command in {"on", "off"} and (number := self._id(value)):
                 if not any(self._id(row.get("id")) == number for row in self._call("lots")):

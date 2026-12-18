@@ -1,0 +1,46 @@
+#public-profile{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:0;color:var(--text);background:var(--bg);overflow:auto;overscroll-behavior:contain}
+#public-profile[open]{display:block}
+#public-profile::backdrop{background:var(--bg)}
+.public-profile-bar{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:12px;padding:calc(10px + env(safe-area-inset-top)) max(16px,calc((100% - 760px)/2)) 10px;background:var(--bg);border-bottom:1px solid var(--line)}
+.public-profile-bar h2{flex:1;margin:0;font-size:16px;line-height:1.35}
+#public-profile-content{max-width:760px;margin:auto;padding:16px 16px calc(38px + env(safe-area-inset-bottom))}
+.public-profile-hero{position:relative;overflow:hidden;padding:clamp(16px,5vw,25px);border:1px solid var(--line);border-radius:24px;background:radial-gradient(ellipse at 92% -22%,#5543b44a,transparent 58%),var(--card)}
+.public-profile-identity{display:flex;align-items:center;gap:16px;min-width:0}
+.public-profile-name{min-width:0}
+.public-profile-name h3{margin:0 0 3px;font-size:clamp(24px,6vw,36px);line-height:1.12;overflow-wrap:anywhere}
+.public-profile-name p,.public-profile-muted{color:var(--muted);font-size:13px;margin:0}
+.public-profile-avatar.avatar{width:64px;height:64px;font-size:27px;border-radius:21px;flex-shrink:0}
+.public-profile-badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.public-profile-badges span{background:#795cf529;color:var(--text);padding:3px 8px;border-radius:20px;font-size:11px}
+.public-profile-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:17px 0}
+.public-profile-stats div{display:grid;gap:4px;padding:10px 6px;text-align:center;border:1px solid var(--line);border-radius:14px;background:#867aff0b}
+.public-profile-stats strong{font-size:clamp(17px,4vw,25px);font-variant-numeric:tabular-nums}
+.public-profile-stats span{font-size:clamp(10px,2.7vw,13px)}
+.public-profile-since{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
+.public-profile-since .icon{width:16px;height:16px}
+.public-profile-site{margin-top:11px}
+.public-profile-picker{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin:17px 0 12px;padding:5px;gap:5px;border:1px solid var(--line);border-radius:17px;background:var(--card)}
+.public-profile-picker button{min-height:44px;background:transparent;color:var(--muted);border:1px solid transparent;border-radius:12px;font:inherit;font-weight:650;cursor:pointer}
+.public-profile-picker button[aria-pressed=true]{color:var(--text);background:#795cf52a;border-color:#967dff40}
+.public-profile-rows{display:grid;gap:8px}
+.public-profile-rows h4{margin:10px 0 2px;color:var(--muted);font-size:13px}
+.public-offer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px;border:1px solid var(--line);border-radius:15px;background:var(--card);text-decoration:none;color:inherit}
+.public-offer:focus-visible,.public-profile-picker button:focus-visible,.chat-profile-link:focus-visible{outline:2px solid #a68eff;outline-offset:3px}
+.public-offer div{display:grid;gap:4px;min-width:0}
+.public-offer strong,.public-review p{overflow-wrap:anywhere}
+.public-offer-price{font-weight:750;flex-shrink:0}
+.public-review{padding:14px;border:1px solid var(--line);border-radius:15px;background:var(--card)}
+.public-review-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.public-review-stars{font-size:17px;letter-spacing:1px;color:#ffc76d}
+.public-review-text{margin:8px 0 0;white-space:pre-line}
+.public-review-reply{border-left:2px solid #8261ed;margin-top:12px;padding:3px 0 3px 11px;font-size:13px}
+.public-review-reply p{margin:4px 0 0;white-space:pre-line}
+.public-profile-breakdown{display:grid;gap:3px;padding:12px 14px;border:1px solid var(--line);border-radius:15px;background:var(--card)}
+.public-profile-breakdown div{display:grid;grid-template-columns:30px 1fr;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.public-profile-breakdown progress{width:100%;height:10px;accent-color:#b38eff}
+.public-profile-state{padding:20px 10px;text-align:center;color:var(--muted)}
+.public-profile-state .button{margin:auto}
+.public-reviews-more{justify-self:center}
+#thread-name .chat-profile-link{display:flex;align-items:center;gap:9px;min-width:0;padding:0;background:transparent;color:inherit;font:inherit;text-align:left;border:0;cursor:pointer}
+.chat-profile-link>span:nth-child(2){min-width:0;overflow-wrap:anywhere}
+.chat-profile-link>.icon{flex-shrink:0;width:16px;height:16px;color:#ac95ff}

@@ -5073,6 +5073,19 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
     @router.message(Command("start"))
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext) -> None:
+        payload = (getattr(message, "text", None) or "").split(maxsplit=1)
+        if len(payload) == 2 and (entry := re.fullmatch(
+            r"fplug_(info|telethon)_([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})", payload[1]
+        )):
+            owner = message.from_user.id
+            if message.chat.type != "private" or message.chat.id != owner:
+                return
+            await state.clear()
+            if entry[1] == "telethon":
+                await show_plugin_telethon(message, owner, entry[2])
+            else:
+                await show_plugin_info(message, owner, entry[2])
+            return
         await state.clear()
         await db.ensure_user(message.from_user.id)
         active_accounts = await asyncio.gather(
@@ -10079,13 +10092,15 @@ BIND_TO_NEW_MESSAGE = [on_message]
     async def plugin_info(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         await state.clear()
-        uuid = callback.data.split(":", 1)[1]
-        plugin_runtime = manager.plugins.runtimes.get(callback.from_user.id)
+        await show_plugin_info(callback.message, callback.from_user.id, callback.data.split(":", 1)[1])
+
+    async def show_plugin_info(target: Message, user_id: int, uuid: str) -> None:
+        plugin_runtime = manager.plugins.runtimes.get(user_id)
         plugin = plugin_runtime.plugins.get(uuid) if plugin_runtime else None
         if not plugin:
-            await callback.message.answer("Плагин не найден.")
+            await target.answer("Плагин не найден.")
             return
-        stored_plugin = await db.get_plugin(callback.from_user.id, uuid)
+        stored_plugin = await db.get_plugin(user_id, uuid)
         ai_generated = bool(stored_plugin and stored_plugin["ai_generated"])
         hooks_count = sum(len(value) for value in plugin.hooks.values())
         publication = await db.get_catalog_plugin(uuid)
@@ -10098,7 +10113,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
         telethon_status = "не используется"
         if plugin.telethon_enabled:
             telethon_row = await db.get_plugin_telethon_session(
-                callback.from_user.id, uuid
+                user_id, uuid
             )
             telethon_status = "подключён" if telethon_row else "не авторизован"
             rows.append([("📱 Telegram / Telethon", f"plugin_telethon:{uuid}")])
@@ -10107,7 +10122,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
             if publication["is_official"]:
                 publication_status = "🛡 официальная публикация"
                 rows.append([("🧭 Открыть в каталоге", f"catalog_view:{uuid}:0")])
-            elif publication["owner_telegram_id"] == callback.from_user.id:
+            elif publication["owner_telegram_id"] == user_id:
                 publication_status = "✅ опубликован вами"
                 rows.append([("📝 Обновить публикацию", f"catalog_publish_start:{uuid}")])
                 rows.append([("Убрать из каталога", f"catalog_unpublish_ask:{uuid}")])
@@ -10121,7 +10136,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
             [("🗑 Удалить", f"plugin_delete_ask:{uuid}")],
             [("⬅️ Мои плагины", "my_plugins")],
         ])
-        await callback.message.answer(
+        await target.answer(
             ("🤖 <b>СГЕНЕРИРОВАНО ИИ</b>\n" if ai_generated else "")
             + f"🧩 <b>{html.escape(plugin.name)}</b> v{html.escape(plugin.version)}\n"
             f"{html.escape(plugin.description)}\n\n"

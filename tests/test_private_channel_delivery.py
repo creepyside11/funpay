@@ -153,3 +153,18 @@ def test_ambiguous_creation_is_never_repeated_and_refund_blocks_transfer():
         gateway.transfer_owner.assert_not_awaited()
         p.fp.send_message.assert_not_called()
     asyncio.run(run())
+
+
+def test_unarmed_channel_delivery_does_not_read_or_touch_real_orders():
+    async def run():
+        p = plugin()
+        p.raw_config = AsyncMock(return_value={"armed": False, "session_id": 7})
+        order = NS(id="TEST001", buyer_id=19, chat_id="users-8-19",
+                   status=OrderStatuses.PAID, lot_id=51)
+        await p.enqueue(order)
+        p.fp.get_order.assert_not_called()
+        p.fp.send_message.assert_not_called()
+        p.db.execute.assert_not_awaited()
+        assert await p.gateway({"session_id": 7}, {"armed": False, "session_id": 7}) is None
+        p.service.get_client_by_session.assert_not_called()
+    asyncio.run(run())

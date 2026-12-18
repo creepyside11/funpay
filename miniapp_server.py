@@ -26,6 +26,7 @@ from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
 import miniapp_quick_replies as quick_replies
+import miniapp_profiles as profiles
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -359,6 +360,9 @@ class Dashboard:
         self.avatar_cache = OrderedDict()
         self.avatar_requests = deque()
         self.avatar_inflight = 0
+        self.profile_inflight = 0
+        self.profile_cache = OrderedDict()
+        self.profile_peers = OrderedDict()
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.market_cache: OrderedDict[
             tuple[int, str], tuple[AccountRuntime, float, asyncio.Task[dict[str, Any]]]
@@ -528,12 +532,14 @@ class Dashboard:
                                 if field in permissions and part in (None, field):
                                     result.update(await self.market_data(runtime, field))
                 else:
-                    required = {"orders": "orders", "lot": "edit_lots", "chats": "chats",
+                    required = {"orders": "orders", "lot": "edit_lots", "chats": "chats", "profile": "chats",
                                 "history": "chats", "send": "reply", "image": "reply", "raise": "raise_lots"}
                     if action != "menu" and required.get(action) not in permissions:
                         return self.response({"error": "Нет права на это действие."}, 403)
                     if not runtime:
                         return self.response({"error": "Аккаунт пока не подключён к FunPay."}, 503)
+                    if action == "profile" and body.get("chat") is None:
+                        return self.response({"error": "Профиль продавца доступен владельцу."}, 403)
                     if action == "menu":
                         if not permissions.intersection({"orders", "publish_lots"}):
                             return self.response({"error": "Нет права на это действие."}, 403)
@@ -592,7 +598,77 @@ class Dashboard:
                             "expires": row["invite_until"].isoformat(), "permissions": row["permissions"]}
                            for row in rows]}
 
+    async def public_profile(self, runtime, body):
+        account = runtime.account
+        chat = body.get("chat")
+        cursor = body.get("cursor")
+        raw_cursor = None
+        if cursor is not None:
+            if not isinstance(cursor, str) or len(cursor) > 225:
+                raise ControlError("Неверная страница отзывов.")
+            raw_cursor, sep, signature = cursor.partition(".")
+            if not sep or not profiles.CURSOR.fullmatch(raw_cursor) or raw_cursor == "0" or not signature.isascii():
+                raise ControlError("Неверная страница отзывов.")
+        if self.profile_inflight >= 4:
+            raise ControlError("Слишком много запросов. Попробуйте чуть позже.")
+        self.profile_inflight += 1
+        try:
+            if chat is None:
+                peer = account.id
+            else:
+                chat_id = positive_id(chat)
+                shortcut = account.get_chat_by_id(chat_id)
+                if not shortcut:
+                    raise ControlError("Обновите список чатов и выберите диалог.")
+                key = self._chat_avatar_key(runtime, shortcut)
+                cached = self.profile_peers.get(key)
+                peer = cached[1] if cached and cached[0] > time.monotonic() else None
+                if peer is None:
+                    try:
+                        identity = await asyncio.to_thread(account.get_chat, chat_id, False, "ru")
+                        peer = profiles.profile_peer(identity.html)
+                    except Exception:
+                        peer = None
+                    if peer is None or peer == account.id:
+                        raise ControlError("У этого диалога нет доступного профиля FunPay.")
+                    self.cache_profile_peer(runtime, shortcut, peer)
+            scope = f"profile:{runtime.telegram_id}:{runtime.account_key}:{account.id}:{peer}:"
+            if raw_cursor is not None:
+                expected = hmac.new(self.secret, (scope + raw_cursor).encode(), "sha256").hexdigest()
+                if not hmac.compare_digest(expected, signature):
+                    raise ControlError("Неверная страница отзывов.")
+            key = (runtime.telegram_id, runtime.account_key, account.id, peer, raw_cursor)
+            cached = self.profile_cache.get(key)
+            if cached and cached[0] > time.monotonic():
+                self.profile_cache.move_to_end(key)
+                return cached[1]
+            try:
+                result = await asyncio.to_thread(profiles.read_profile, peer, raw_cursor)
+            except (ValueError, requests.RequestException) as exc:
+                raise ControlError("Профиль FunPay сейчас недоступен. Попробуйте позже.") from exc
+            page = result.get("profile", result)
+            if continuation := page.get("next_cursor"):
+                token = hmac.new(self.secret, (scope + continuation).encode(), "sha256").hexdigest()
+                page["next_cursor"] = f"{continuation}.{token}"
+            self.profile_cache[key] = (time.monotonic() + 45, result)
+            self.profile_cache.move_to_end(key)
+            if len(self.profile_cache) > 64:
+                self.profile_cache.popitem(last=False)
+            return result
+        finally:
+            self.profile_inflight -= 1
+
+    def cache_profile_peer(self, runtime, chat, peer):
+        if peer is not None:
+            key = self._chat_avatar_key(runtime, chat)
+            self.profile_peers[key] = (time.monotonic() + 180, peer)
+            self.profile_peers.move_to_end(key)
+            if len(self.profile_peers) > 256:
+                self.profile_peers.popitem(last=False)
+
     async def perform(self, uid, runtime, action, body, *, show_deals=True):
+        if action == "profile":
+            return await self.public_profile(runtime, body)
         if action == "quick-replies":
             if runtime.telegram_id != uid:
                 raise ControlError("Шаблоны доступны владельцу аккаунта.")
@@ -677,6 +753,7 @@ class Dashboard:
                 messages = sorted((m for m in messages if before is None or m.id < before), key=lambda m: m.id)
                 after = positive_id(body["after"]) if body.get("after") else None
                 deals = await asyncio.to_thread(chat_deals, account, chat_id, messages, after) if show_deals else {}
+                self.cache_profile_peer(runtime, chat, known_chat_peer(account, messages))
                 avatar = await self.resolve_chat_avatar(runtime, chat, messages)
                 return {"avatar": avatar, "messages": [
                     {**message_data(m, account.id), **({"deal": deals[m.id]} if m.id in deals else {})}
@@ -786,7 +863,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp"}:
+        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 
@@ -828,8 +905,8 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation}", dashboard.api)
-    app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise}", dashboard.shared_api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation|profile}", dashboard.api)
+    app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise|profile}", dashboard.shared_api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()
