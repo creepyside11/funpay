@@ -388,6 +388,7 @@
       current.orders = [...found.values()]; current.cursor = result.next_cursor;
       current.skipped = (more ? current.skipped : 0) + (result.orders_skipped || 0);
       current.ready = true;
+      if (visiblePage === "orders") void loadTeamOrders(true, result.confirmations.map(order => String(order.id)));
     } catch (e) { if (current === confirmationList) current.error = e.message; }
     finally { if (current === confirmationList) { current.loading = false; drawOrders(); } }
   }
@@ -483,6 +484,7 @@
       data.next_cursor = page.next_cursor;
       data.has_more_orders = !!page.next_cursor;
       drawOrders();
+      if (visiblePage === "orders") void loadTeamOrders(true, page.orders.map(order => String(order.id)));
       drawActivity();
     }).finally(() => { paging = null; byId("more-orders").disabled = false; });
     return paging;
@@ -547,16 +549,214 @@
     })();
   }
 
+  function newTeamOrders(key = null) {
+    return {key, members:[], records:new Map(), self:null, filter:"all", ready:false, loading:false, error:""};
+  }
+
+  let teamOrders = newTeamOrders(), teamEdit = null;
+  const teamEditor = byId("team-order-editor");
+
+  function teamEnabled() {
+    return !!data.account && (demo || data.state === "connected") && can("orders");
+  }
+
+  function paintTeamOrders() {
+    const state = teamOrders;
+    const visible = teamEnabled();
+    byId("team-orders-tools").hidden = !visible;
+    byId("team-orders-filters").hidden = !visible || !state.ready || guest;
+    byId("team-orders-caption").textContent = guest
+      ? "Ваши назначения • только просмотр"
+      : "Назначения и ручные отметки. Деньги не переводятся.";
+    const status = state.loading ? "Загружаем отметки команды…" : state.error;
+    byId("team-orders-status").textContent = status;
+    byId("team-orders-status").hidden = !status;
+    byId("team-orders-refresh").disabled = state.loading;
+    for (const control of byId("team-orders-filters").querySelectorAll("button")) {
+      control.setAttribute("aria-pressed", String(control.dataset.filter === state.filter));
+    }
+  }
+
+  async function loadTeamOrders(force = false, orderIds = null) {
+    if (!teamEnabled()) return false;
+    const key = data.account.key;
+    if (teamOrders.key !== key) teamOrders = newTeamOrders(key);
+    const state = teamOrders;
+    if (state.loading || (state.ready && !force)) return state.ready;
+    state.loading = true;
+    state.error = "";
+    const ids = orderIds && [...new Set(orderIds)].slice(0, 150);
+    const scoped = !!ids?.length;
+    paintTeamOrders();
+    try {
+      const result = demo ? {members:[{id:"1",name:"Вы"},{id:"2",name:"Алексей"},{id:"3",name:"Мария"}],
+        self_id:"1", records:[...state.records.values()]} : await api("team-orders", {
+          operation:"list", ...(scoped ? {order_ids:ids} : {})
+        });
+      if (state !== teamOrders || data.account?.key !== key) return false;
+      state.members = result.members;
+      state.self = result.self_id == null ? null : String(result.self_id);
+      if (!scoped) state.records.clear();
+      else for (const id of ids) state.records.delete(id);
+      for (const record of result.records) state.records.set(String(record.order_id), record);
+      state.ready = true;
+      return true;
+    } catch (e) {
+      if (state === teamOrders) state.error = e.message;
+      return false;
+    } finally {
+      if (state === teamOrders) {
+        state.loading = false;
+        drawOrders();
+      }
+    }
+  }
+
+  function teamOrderMatches(order) {
+    if (!teamOrders.ready || teamOrders.filter === "all" || guest) return true;
+    const record = teamOrders.records.get(String(order.id));
+    if (record?.assignee_id == null) return false;
+    const mine = String(record.assignee_id) === teamOrders.self;
+    return teamOrders.filter === "mine" ? mine
+      : teamOrders.filter === "team" ? !mine : !record.paid;
+  }
+
+  function teamOrderRow(order) {
+    const card = orderRow(order);
+    if (!teamEnabled() || !teamOrders.ready) return card;
+    const record = teamOrders.records.get(String(order.id));
+    const assigned = record?.assignee_id != null;
+    if (guest && !assigned) return card;
+    const row = element("div", "team-order-row"), meta = element("div", "team-order-meta");
+    row.dataset.teamOrderId = String(order.id);
+    const mine = assigned && String(record.assignee_id) === teamOrders.self;
+    const assignee = assigned ? (mine ? "Я" : record.assignee_name || "Участник") : "Без исполнителя";
+    const person = element("span", "team-order-person", guest && mine ? "Назначено вам" : assignee);
+    if (!guest && assigned) person.title = "Исполнитель: " + assignee;
+    meta.append(person);
+    if (assigned) {
+      const payout = element("span", "team-order-state " + (record.paid ? "is-paid" : "is-unpaid"),
+        record.paid ? "Выплата отмечена" : "Без отметки выплаты");
+      if (record.paid_at) payout.title = "Отмечено " + dateLabel(record.paid_at, formatDate);
+      meta.append(payout);
+    }
+    if (!guest) {
+      const edit = element("button", "team-edit-button", assigned ? "Изменить" : "Назначить");
+      edit.type = "button";
+      edit.setAttribute("aria-label", `Изменить назначение заказа #${order.id}`);
+      edit.setAttribute("aria-haspopup", "dialog");
+      edit.onclick = () => openTeamOrder(order);
+      meta.append(edit);
+    }
+    row.append(card, meta);
+    return row;
+  }
+
+  function updateTeamEdit(resetPaid = false) {
+    const assignment = byId("team-order-assignee"), check = byId("team-order-paid");
+    const hint = byId("team-order-hint");
+    const changed = assignment.value !== teamEdit.original;
+    const wasPaid = !!teamEdit.record?.paid;
+    const inactive = !!assignment.value && [...assignment.options].some(option => option.value === assignment.value && option.disabled);
+    if (resetPaid) check.checked = !changed && wasPaid;
+    assignment.disabled = teamEdit.saving || wasPaid;
+    check.disabled = teamEdit.saving || !assignment.value || changed || (inactive && !wasPaid);
+    hint.textContent = wasPaid ? "Чтобы сменить исполнителя, снимите отметку выплаты и сохраните."
+      : inactive ? "Этот исполнитель больше не в команде. Выберите другого."
+      : !assignment.value ? "Сначала назначьте исполнителя."
+      : changed ? "Сохраните исполнителя, затем отметьте выплату." : "";
+    byId("team-order-form").querySelector('button[type="submit"]').disabled = teamEdit.saving ||
+      (inactive && (!wasPaid || check.checked)) || (!changed && check.checked === wasPaid);
+  }
+
+  function fillTeamEdit() {
+    const order = teamEdit.order;
+    teamEdit.record = teamOrders.records.get(String(order.id));
+    teamEdit.original = teamEdit.record?.assignee_id == null ? "" : String(teamEdit.record.assignee_id);
+    byId("team-order-label").textContent = "#" + order.id + (order.title ? " · " + order.title : "");
+    const assignment = byId("team-order-assignee");
+    const members = new Map(teamOrders.members.map(member => [String(member.id), member.name]));
+    if (teamOrders.self) members.set(teamOrders.self, "Я");
+    const options = [new Option("Без исполнителя", "")];
+    if (teamOrders.self) options.push(new Option("Назначить себе", teamOrders.self));
+    for (const [id, name] of members) {
+      if (id !== teamOrders.self) options.push(new Option(name || "Участник", id));
+    }
+    if (teamEdit.original && !members.has(teamEdit.original)) {
+      const inactive = new Option((teamEdit.record.assignee_name || "Участник") + " · доступ отозван", teamEdit.original);
+      inactive.disabled = true;
+      options.push(inactive);
+    }
+    assignment.replaceChildren(...options);
+    assignment.value = teamEdit.original;
+    updateTeamEdit(true);
+  }
+
+  function openTeamOrder(order) {
+    if (guest || !teamEnabled() || !teamOrders.ready || teamEditor.open) return;
+    teamEdit = {order, state:teamOrders, saving:false};
+    errorAt("team-order-error");
+    fillTeamEdit();
+    teamEditor.showModal();
+  }
+
+  async function saveTeamOrder(event) {
+    event.preventDefault();
+    const edit = teamEdit;
+    const form = byId("team-order-form"), save = form.querySelector('button[type="submit"]');
+    if (!edit || edit.saving || save.disabled || guest || edit.state !== teamOrders) return;
+    const assignment = byId("team-order-assignee"), check = byId("team-order-paid");
+    const assignee = assignment.value || null;
+    const paid = !!(assignee && !check.disabled && check.checked);
+    const order_id = String(edit.order.id);
+    const version = edit.record?.version ?? 0;
+    edit.saving = true;
+    save.disabled = true;
+    assignment.disabled = true;
+    check.disabled = true;
+    errorAt("team-order-error");
+    try {
+      const result = demo ? {record:{order_id, assignee_id:assignee, assignee_name:teamOrders.members.find(x=>x.id===assignee)?.name || null,
+        paid, paid_at:paid ? new Date().toISOString() : null, version:version + 1}}
+        : await api("team-orders", {operation:"set", order_id, assignee_id:assignee, paid, version});
+      if (edit.state !== teamOrders) return;
+      if (result.record == null) teamOrders.records.delete(order_id);
+      else teamOrders.records.set(order_id, result.record);
+      if (teamEdit === edit && teamEditor.open) teamEditor.close();
+      drawOrders();
+      const savedRow = [...byId("orders-list").querySelectorAll(".team-order-row")]
+        .find(row => row.dataset.teamOrderId === order_id);
+      savedRow?.querySelector(".team-edit-button")?.focus({preventScroll:true});
+      byId("feedback").textContent = "Отметка команды сохранена. Деньги не переводились.";
+    } catch (e) {
+      if (teamEdit !== edit || edit.state !== teamOrders) return;
+      if (await loadTeamOrders(true, [order_id]) && teamEdit === edit) {
+        const latest = teamOrders.records.get(order_id);
+        if (version !== (latest?.version ?? 0)) fillTeamEdit();
+      }
+      if (teamEdit === edit) errorAt("team-order-error", e.message);
+    } finally {
+      if (teamEdit === edit) {
+        edit.saving = false;
+        assignment.disabled = false;
+        updateTeamEdit();
+      } else if (!teamEdit) {
+        assignment.disabled = false;
+      }
+    }
+  }
+
   function drawOrders() {
+    paintTeamOrders();
     const isConfirmation = orderFilter === "confirmation" && !guest;
     byId("confirmation-filter").hidden = guest;
     byId("confirmation-tip").hidden = !isConfirmation;
     const more = byId("more-orders"), list = byId("orders-list");
     if (isConfirmation) {
-      const state = confirmationList, orders = state.orders.filter(orderMatches);
+      const state = confirmationList, orders = state.orders.filter(order => orderMatches(order) && teamOrderMatches(order));
       const empty = state.error || (state.loading ? "Загрузка…" : state.cursor
         ? "На загруженной странице таких заказов нет." : "Заказы старше 48 часов без подтверждения не найдены.");
-      renderRows(list, orders, orderRow, empty);
+      renderRows(list, orders, teamOrderRow, empty);
       if (state.error && orders.length) list.append(element("p","access-error",state.error));
       more.hidden=!state.cursor && !state.error;
       more.disabled=state.loading;
@@ -565,8 +765,10 @@
         (state.cursor || state.skipped ? " · список неполный" : "");
       return;
     }
-    const orders = (data.orders || []).filter(orderMatches);
-    renderRows(list, orders, orderRow, dataMessage(data.orders, "Заказы не найдены"));
+    const orders = (data.orders || []).filter(order => orderMatches(order) && teamOrderMatches(order));
+    const empty = teamOrders.ready && teamOrders.filter !== "all"
+      ? "На загруженных страницах таких заказов нет." : "Заказы не найдены";
+    renderRows(list, orders, teamOrderRow, dataMessage(data.orders, empty));
     more.hidden=!data.next_cursor; more.disabled=!!paging; more.textContent="Загрузить ещё";
     byId("order-subtitle").textContent = data.orders_skipped
       ? "Неполные данные · пропущено строк " + data.orders_skipped : "Последние продажи на FunPay";
@@ -634,6 +836,10 @@
   function resetPrivate() {
     listVersion++;
     publicProfiles.close();
+    teamOrders = newTeamOrders();
+    teamEdit = null;
+    if (teamEditor.open) teamEditor.close();
+    byId("team-order-assignee").disabled = false;
     for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet"), confirmationSheet]) if (modal.open) modal.close();
     confirmationList = {orders:[], cursor:null, ready:false, loading:false, key:null, skipped:0, error:""};
     quickRevision++; quickKey=null; quickData=[]; quickLoaded=false; quickLoading=false; quickError="";
@@ -1577,6 +1783,16 @@
       }
       return loadMore().catch(e => showNotice(e.message));
     };
+    byId("team-orders-refresh").onclick = () => void loadTeamOrders(true);
+    bindFilter("team-orders-filters", value => { teamOrders.filter = value; drawOrders(); });
+    byId("team-order-close").onclick = () => teamEditor.close();
+    teamEditor.onclose = () => {
+      teamEdit = null;
+      byId("team-order-assignee").disabled = false;
+    };
+    byId("team-order-assignee").onchange = () => updateTeamEdit(true);
+    byId("team-order-paid").onchange = () => updateTeamEdit();
+    byId("team-order-form").onsubmit = saveTeamOrder;
     byId("confirmation-close").onclick = () => confirmationSheet.close();
     confirmationSheet.onclose = () => confirmationBody.replaceChildren();
     byId("panel-close").onclick = () => panel.close();
@@ -1698,6 +1914,7 @@
     drawActivity();
     renderRows(byId("recent-orders"), (data.orders || []).slice(0, 4), orderRow, dataMessage(data.orders, "Пока нет заказов"));
     drawOrders();
+    if (visiblePage === "orders" && teamEnabled() && teamOrders.key !== account?.key) void loadTeamOrders();
     drawLots();
     drawSettings("settings-list", automate);
     drawSettings("notifications-list", notifications);
@@ -1835,6 +2052,8 @@
     if (panel.open) panel.close();
     if (inviteSheet.open) inviteSheet.close();
     if (confirmationSheet.open) confirmationSheet.close();
+    if (teamEditor.open) teamEditor.close();
+    if (page === "orders") void loadTeamOrders(true);
     loadList();
     if (page === "access") void loadAccess(true);
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;

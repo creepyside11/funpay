@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import unicodedata
 
 PERMISSIONS = {
     "balance": "Видеть баланс",
@@ -27,11 +28,13 @@ CREATE TABLE IF NOT EXISTS funpay_dashboard_grants (
     token_hash BYTEA UNIQUE,
     permissions TEXT[] NOT NULL,
     guest_id BIGINT,
+    guest_name TEXT,
     target_id BIGINT,
     invite_until TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE funpay_dashboard_grants ADD COLUMN IF NOT EXISTS target_id BIGINT;
+ALTER TABLE funpay_dashboard_grants ADD COLUMN IF NOT EXISTS guest_name TEXT;
 CREATE INDEX IF NOT EXISTS dashboard_grants_account_idx ON funpay_dashboard_grants(account_id);
 CREATE INDEX IF NOT EXISTS dashboard_grants_guest_idx ON funpay_dashboard_grants(guest_id);
 """
@@ -83,19 +86,40 @@ async def issue(db, owner_id, account_id, permissions, target_id=None):
     return (token, row["invite_until"]) if row else None
 
 
-async def redeem(db, guest_id, token):
+def verified_guest_name(value):
+    if not isinstance(value, str):
+        return None
+    safe = "".join(char for char in value[:160]
+                   if not unicodedata.category(char).startswith("C") or char == "\u200d")
+    return " ".join(safe.split())[:72] or None
+
+
+async def redeem(db, guest_id, token, guest_name=None):
     if not INVITE.fullmatch(token):
         return None
     # UPDATE locks and rechecks the target row: only one Telegram user can claim it.
     return await db.fetchrow("""
-        UPDATE funpay_dashboard_grants g SET guest_id=$1, token_hash=NULL
+        UPDATE funpay_dashboard_grants g SET guest_id=$1, token_hash=NULL, guest_name=$3
           FROM marketplace_accounts a
          WHERE g.token_hash=$2 AND g.guest_id IS NULL AND g.invite_until > NOW()
            AND (g.target_id IS NULL OR g.target_id=$1)
            AND a.id=g.account_id AND a.enabled AND a.marketplace='funpay' AND a.telegram_id<>$1
          RETURNING g.id, a.label
-    """, guest_id, hash_token(token))
+    """, guest_id, hash_token(token), verified_guest_name(guest_name))
 
+
+async def update_guest_name(db, guest_id, account_id, grant_id, value):
+    name = verified_guest_name(value)
+    if not name or not isinstance(grant_id, str) or not GRANT.fullmatch(grant_id):
+        return
+    await db.execute("""
+        UPDATE funpay_dashboard_grants g SET guest_name=$4
+          FROM marketplace_accounts a
+         WHERE a.id=g.account_id AND a.id=$2 AND a.marketplace='funpay' AND a.enabled
+           AND g.guest_id=$1 AND g.guest_name IS DISTINCT FROM $4
+           AND EXISTS (SELECT 1 FROM funpay_dashboard_grants checked
+                        WHERE checked.account_id=a.id AND checked.guest_id=$1 AND checked.id=$3)
+    """, guest_id, account_id, grant_id, name)
 
 async def incoming(db, guest_id):
     return await db.fetch("""

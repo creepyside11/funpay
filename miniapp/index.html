@@ -7,11 +7,11 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="/miniapp/brand.svg?v=monogram-1">
   <title>FunPay · Кабинет продавца</title>
-  <link rel="stylesheet" href="/miniapp/app.css?v=activity-1"><link rel="stylesheet" href="/miniapp/cabinet.css?v=9">
+  <link rel="stylesheet" href="/miniapp/app.css?v=activity-1"><link rel="stylesheet" href="/miniapp/cabinet.css?v=team-orders-1">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="/miniapp/profiles.css?v=2">
   <script defer src="/miniapp/profiles.js?v=1"></script>
-  <script defer src="/miniapp/app.js?v=dashboard-polish-1"></script>
+  <script defer src="/miniapp/app.js?v=team-orders-1"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -141,6 +141,19 @@
             <button type="button" data-filter="refund" aria-pressed="false">Возвраты</button>
             <button type="button" data-filter="confirmation" id="confirmation-filter" aria-pressed="false">Без подтверждения 48 ч+</button>
           </div>
+          <aside id="team-orders-tools" class="team-orders-tools" hidden aria-labelledby="team-orders-title">
+            <div class="team-orders-header">
+              <div><h3 id="team-orders-title">Работа команды</h3><p id="team-orders-caption">Исполнители и отметки о выплатах</p></div>
+              <button type="button" class="team-reload" id="team-orders-refresh" aria-label="Обновить отметки команды"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+            </div>
+            <div class="filters" id="team-orders-filters" aria-label="Фильтр по исполнителю и выплате" hidden>
+              <button type="button" data-filter="all" aria-pressed="true">Все</button>
+              <button type="button" data-filter="mine" aria-pressed="false">Мои</button>
+              <button type="button" data-filter="team" aria-pressed="false">Команда</button>
+              <button type="button" data-filter="unpaid" aria-pressed="false">Без отметки выплаты</button>
+            </div>
+            <p class="team-orders-status" id="team-orders-status" role="status" hidden></p>
+          </aside>
           <aside class="confirmation-tip" id="confirmation-tip" hidden><svg class="icon"><use href="#i-clock"/></svg><div>
             <strong>Оплачены больше двух суток назад</strong><p>Возраст считается по дате заказа. Готовь обращение только если заказ выполнен.</p>
           </div></aside>
@@ -286,6 +299,22 @@
       <button type="button" class="icon-button" id="quick-close" aria-label="Закрыть шаблоны"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
     <div id="quick-body"></div>
+  </dialog>
+  <dialog id="team-order-editor" class="detail" aria-labelledby="team-order-editor-title">
+    <div class="panel-head">
+      <div><p class="team-editor-kicker">РАБОТА КОМАНДЫ</p><h2 id="team-order-editor-title">Назначение заказа</h2></div>
+      <button type="button" class="icon-button" id="team-order-close" aria-label="Закрыть"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <form id="team-order-form">
+      <p class="team-editor-order" id="team-order-label"></p>
+      <label class="team-field" for="team-order-assignee">Исполнитель<select id="team-order-assignee"></select></label>
+      <label class="team-paid-check" for="team-order-paid"><input id="team-order-paid" type="checkbox">
+        <span><strong>Выплата отмечена</strong><small>Ручная отметка. Деньги не переводятся.</small></span>
+      </label>
+      <p id="team-order-hint" class="team-editor-hint" aria-live="polite"></p>
+      <p id="team-order-error" class="access-error" role="alert" hidden></p>
+      <button type="submit" class="button button-primary team-editor-save">Сохранить</button>
+    </form>
   </dialog>
   <dialog id="public-profile" aria-labelledby="public-profile-title">
     <div class="public-profile-bar">

@@ -145,7 +145,7 @@ def _install_dashboard() -> None:
                 await message.answer("Кабинет временно недоступен. Попробуйте позже.")
                 return
             token = (command.args or "").removeprefix("fpview_")
-            access = await sharing.redeem(db, message.from_user.id, token)
+            access = await sharing.redeem(db, message.from_user.id, token, message.from_user.first_name)
             if not access:
                 await message.answer("Ссылка уже использована, истекла или отозвана. "
                                      "Свои приглашения можно открыть командой /shared.")

@@ -505,9 +505,14 @@ def test_owner_issues_scoped_invite_without_storing_plaintext(monkeypatch):
         assert perms == ["chats", "reply"] and target_id == 70
         with pytest.raises(ControlError):
             await dash.perform(13, rt, "access", {"operation": "create", "permissions": ["plugins"]})
-        await sharing.redeem(dash.db, 70, token)
-        sql, guest, hashed = dash.db.fetchrow.call_args.args
+        await sharing.redeem(dash.db, 70, token, "  Анна  \u202e ")
+        sql, guest, hashed, name = dash.db.fetchrow.call_args.args
         assert guest == 70 and hashed == encoded and "token_hash=NULL" in sql and "g.guest_id IS NULL" in sql
+        assert name == "Анна" and "guest_name=$3" in sql
+        await sharing.update_guest_name(dash.db, 70, 9, "a" * 24, " Аня   ")
+        sql, *args = dash.db.execute.call_args.args
+        assert args == [70, 9, "a" * 24, "Аня"]
+        assert "checked.account_id=a.id" in sql and "checked.guest_id=$1" in sql and "checked.id=$3" in sql
     asyncio.run(run())
 
 

@@ -29,6 +29,7 @@ from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
 import miniapp_quick_replies as quick_replies
 import miniapp_profiles as profiles
+import miniapp_team_orders as team_orders
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -501,6 +502,14 @@ class Dashboard:
                 if runtime and runtime.telegram_id != owner:
                     return self.revoked()
                 if action == "snapshot":
+                    if "fast" in request.query and "orders" in permissions:
+                        try:
+                            await asyncio.wait_for(
+                                sharing.update_guest_name(self.db, uid, key, ident, user.get("first_name")),
+                                timeout=1,
+                            )
+                        except Exception as exc:
+                            logger.debug("Mini App guest display name not saved (%s)", type(exc).__name__)
                     part = request.query.get("part")
                     part = part if part in ("orders", "lots") else None
                     if part is not None and part not in permissions:
@@ -525,7 +534,7 @@ class Dashboard:
                                 if field in permissions and part in (None, field):
                                     result.update(await self.market_data(runtime, field))
                 else:
-                    required = {"orders": "orders", "lot": "edit_lots", "chats": "chats", "profile": "chats",
+                    required = {"orders": "orders", "team-orders": "orders", "lot": "edit_lots", "chats": "chats", "profile": "chats",
                                 "history": "chats", "send": "reply", "image": "reply", "raise": "raise_lots"}
                     if action != "menu" and required.get(action) not in permissions:
                         return self.response({"error": "Нет права на это действие."}, 403)
@@ -539,6 +548,15 @@ class Dashboard:
                         # No caller-provided identity, account ID, or raw menu callbacks.
                         result = await self.controls.menu(uid, runtime, body, (ident, permissions))
                         self.market_cache.pop((id(runtime), "lots"), None)
+                    elif action == "team-orders":
+                        if body.get("operation") != "list":
+                            return self.response({"error": "Менять назначение и отметку выплаты может только владелец."}, 403)
+                        try:
+                            result = await team_orders.list_guest(
+                                self.db, owner, key, uid, ident, user.get("first_name"), body
+                            )
+                        except ValueError as exc:
+                            raise ControlError(str(exc)) from exc
                     elif action == "raise":
                         if body.get("confirm") is not True:
                             raise ControlError("Подтвердите поднятие лотов.")
@@ -548,7 +566,8 @@ class Dashboard:
                     else:
                         result = await self.perform(uid, runtime, action, body,
                                                     show_deals="orders" in permissions)
-                if not await sharing.grant(self.db, uid, ident):
+                latest = await sharing.grant(self.db, uid, ident)
+                if not latest or (action == "team-orders" and "orders" not in latest["permissions"]):
                     return self.revoked()
                 if self.manager.funpay_account_runtimes.get(key) is not runtime:
                     return self.response({"error": "Аккаунт переподключается. Обновите кабинет."}, 503)
@@ -732,6 +751,19 @@ class Dashboard:
     async def perform(self, uid, runtime, action, body, *, show_deals=True):
         if action == "profile":
             return await self.public_profile(runtime, body)
+        if action == "team-orders":
+            if runtime.telegram_id != uid:
+                raise ControlError("Назначения доступны владельцу аккаунта.")
+            try:
+                if body.get("operation") == "list":
+                    return await team_orders.list_owned(self.db, uid, runtime.account_key, body)
+                if body.get("operation") == "set":
+                    return await team_orders.set_owned(
+                        self.db, uid, runtime, body, lambda: self.manager.get(uid) is runtime
+                    )
+                raise ValueError("Неизвестное действие команды.")
+            except ValueError as exc:
+                raise ControlError(str(exc)) from exc
         if action == "quick-replies":
             if runtime.telegram_id != uid:
                 raise ControlError("Шаблоны доступны владельцу аккаунта.")
@@ -975,8 +1007,8 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
 
-    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation|profile}", dashboard.api)
-    app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise|profile}", dashboard.shared_api)
+    app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation|profile|team-orders}", dashboard.api)
+    app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise|profile|team-orders}", dashboard.shared_api)
 
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()

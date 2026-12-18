@@ -861,6 +861,8 @@ class Database:
         )
         from miniapp_sharing import DB_SCHEMA as sharing_schema
         await self.execute(sharing_schema)
+        from miniapp_team_orders import DB_SCHEMA as team_orders_schema
+        await self.execute(team_orders_schema)
         from miniapp_quick_replies import DB_SCHEMA as quick_reply_schema
         await self.execute(quick_reply_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
