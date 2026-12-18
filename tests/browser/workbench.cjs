@@ -66,6 +66,106 @@ const row = (p,id) => p.locator('#chat-list [data-chat-id="' + id + '"]');
 const visible = async (p,selector) => p.locator(selector).waitFor({state:"visible"});
 const clickClose = async p => { await p.locator("#thread-close").click(); await p.locator("#thread").waitFor({state:"hidden"}); };
 const onePixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6EwgAAAAASUVORK5CYII=","base64");
+test("catalog keeps the active game and filters, discloses native dependent ranges, and opens an offer", async t=>{
+  const {page:p,open,requests}=await surface(t,{signed:true,width:340,api(action, body){
+    if(action!=="showcase")return;
+    if(body.operation==="games")return body.game
+      ? {game:{id:"7",name:"Fixture Tower",sections:[{id:"lot-18",name:"Аккаунты"},{id:"chip-21",name:"Золото"}]}}
+      : {games:[{id:"7",name:"Fixture Tower",count:2},{id:"8",name:"Fixture Race",count:1}]};
+    const listing={id:"101",title:"Arcade account",seller:"Fixture vendor",amount:2,online:true,auto:false,price:"140.25",currency:"RUB",reviews:8};
+    if(body.operation==="detail"){
+      assert.equal(body.section,"lot-18");assert.equal(body.id,"101");
+      return {listing:{...listing,description:"Детали предложения",
+        attributes:[{name:"Регион",value:"Европа"}],url:"https://funpay.com/lots/offer?id=101"}};
+    }
+    if(body.operation==="list")return {title:"Аккаунты",flags:["online","desc"],currencies:["RUB"],at:"2026-03-21T11:55:00Z",
+      total:1,next:null,revision:"fixture",listings:[listing],
+      fields:[
+        {key:"f-type",name:"Режим",kind:"select",conditions:[],options:[{value:"competitive",name:"Competitive"}]},
+        {key:"f-elo",name:"CS Rating",kind:"range",conditions:[{key:"f-type",values:["competitive"]}],options:[]},
+      ]};
+  }});
+  await open("#catalog");
+  await p.getByRole("searchbox",{name:"Поиск игры или сервиса"}).fill("tower");
+  assert.equal(await p.locator(".market-pick").count(),1);
+  await p.getByRole("button",{name:/Fixture Tower/}).click();
+  await p.getByRole("button",{name:/Аккаунты/}).click();
+  await p.getByRole("button",{name:/Arcade account/}).waitFor();
+  await p.getByText("Цена и фильтры",{exact:true}).click();
+  await p.getByText("Фильтры категории",{exact:true}).click();
+  assert.equal(await p.getByRole("textbox",{name:"CS Rating: от"}).isVisible(),false);
+  await p.getByLabel("Режим",{exact:true}).selectOption("competitive");
+  await p.getByRole("textbox",{name:"CS Rating: от"}).fill("120");
+  await p.getByRole("textbox",{name:"Цена от",exact:true}).fill("95,75");
+  await p.getByLabel("Порядок",{exact:true}).selectOption("price_up");
+  await p.getByRole("checkbox",{name:"Продавцы онлайн"}).check();
+  await p.getByRole("button",{name:"Показать предложения"}).click();
+  await p.getByRole("button",{name:/Arcade account/}).click();
+  assert.deepEqual(requests.filter(({action,body})=>action==="showcase"&&body.operation==="list").at(-1).body,{
+    operation:"list",section:"lot-18",online:true,sort:"price_up",min:"95.75",max:"",
+    filters:{"f-type":"competitive","f-elo":{"min":"120","max":""}},offset:0,
+  });
+  await p.getByRole("dialog",{name:"Arcade account"}).getByText("Детали предложения").waitFor();
+  assert.equal(await p.getByRole("link",{name:"Открыть на FunPay"}).getAttribute("href"),"https://funpay.com/lots/offer?id=101");
+  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),340);
+  await p.evaluate(()=>window.Telegram.WebApp.BackButton.press());
+  await p.getByRole("dialog",{name:"Arcade account"}).waitFor({state:"hidden"});
+  await p.getByText(/^Цена и фильтры ·/).click();
+  assert.equal(await p.getByRole("textbox",{name:"Цена от",exact:true}).inputValue(),"95,75");
+  await p.evaluate(()=>window.Telegram.WebApp.BackButton.press());
+  await p.getByRole("button",{name:/Золото/}).waitFor();
+});
+
+test("catalog does not render late results after leaving an abandoned selection", async t=>{
+  let arrived;
+  const hold=new Promise(r=>arrived=r);
+  const {page:p,open}=await surface(t,{signed:true,width:390,async api(action,body){
+    if(action!=="showcase")return;
+    if(body.operation==="games")return body.game
+      ? {game:{id:"7",name:"Fixture first",sections:[{id:"lot-1",name:"Fixture old"},{id:"lot-2",name:"Fixture new"}]}}
+      : {games:[{id:"7",name:"Fixture first",count:2}]};
+    if(body.section==="lot-1")await hold;
+    return {title:"Test",flags:["desc"],fields:[],currencies:["EUR"],total:1,next:null,revision:"r",
+            listings:[{id:body.section,title:body.section==="lot-1"?"Old offer":"New offer",price:"1.50",currency:"EUR"}]};
+  }});
+  t.after(()=>arrived());
+  await open("#catalog");
+  await p.getByRole("button",{name:/Fixture first/}).click();
+  await p.getByRole("button",{name:/Fixture old/}).click();
+  await p.evaluate(()=>window.Telegram.WebApp.BackButton.press());
+  await p.getByRole("button",{name:/Fixture new/}).click();
+  arrived();
+  await p.getByRole("button",{name:/New offer/}).waitFor();
+  assert.equal(await p.getByRole("button",{name:/Old offer/}).count(),0);
+});
+
+test("compact actions remain usable at narrow mobile widths",async t=>{
+  const projects=[320,360,390,430];
+  for(const width of projects){
+    const {open,page:p}=await surface(t,{width});
+    await open("?demo=1#plugins");
+    const filters=p.locator("#plugin-filters button");
+    assert.ok(await filters.count()>=4);
+    for (const control of await filters.all()){
+      const box=await control.boundingBox(); assert.ok(box.height>=43.9&&box.x>=0&&box.x+box.width<=width+0.1);
+    }
+    await p.locator('.plugin-more summary').first().click();
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
+    await open("?demo=1#orders");
+    const ledger=p.locator("#team-ledger-open");
+    await ledger.click();
+    assert.ok((await p.locator(".ledger-edit").first().boundingBox()).height>=44);
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
+    await open("?demo=1#chats");
+    for(const control of await p.locator("#chat-filters button").all()){
+      const box=await control.boundingBox();
+      assert.ok(box.height>=43.9&&box.x+box.width<=width+0.1, JSON.stringify({width,box}));
+      const actual=await control.evaluate(b=>[b.textContent,b.scrollWidth,b.clientWidth]);
+      assert.ok(actual[1]<=actual[2]+1, JSON.stringify({width,actual}));
+    }
+  }
+});
+
 async function attach(p, file) {
   const chooser = p.waitForEvent("filechooser");
   await p.locator("#attach").click();

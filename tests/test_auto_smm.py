@@ -213,18 +213,20 @@ def test_buyer_link_is_confirmed_before_submission(monkeypatch):
     async def active_job(*_args):
         return job
 
-    async def update_job(job_id, **values):
-        updates.append((job_id, values))
-        job.update(values)
-
     async def send(_job, text):
         messages.append(text)
 
     async def submit(job_id):
         submissions.append(job_id)
 
+    async def set_link(active, status, target_url):
+        values = {"target_url": target_url, "status": status}
+        updates.append((active["id"], values))
+        active.update(values)
+        return True
+
     monkeypatch.setattr(plugin, "_active_buyer_job", active_job)
-    monkeypatch.setattr(plugin, "_update_job", update_job)
+    monkeypatch.setattr(plugin, "_set_buyer_link", set_link)
     monkeypatch.setattr(plugin, "_funpay_send", send)
     monkeypatch.setattr(plugin, "_submit_job", submit)
 
@@ -278,6 +280,8 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
     fake_database = FakeDatabase()
     monkeypatch.setattr(plugin, "_db", lambda: fake_database)
     monkeypatch.setattr(plugin, "_telegram_id", lambda: 7)
+    from types import SimpleNamespace
+    monkeypatch.setattr(plugin, "_cardinal", SimpleNamespace(account=SimpleNamespace(id=200)))
     monkeypatch.setattr(plugin, "_funpay_send", funpay_send)
 
     asyncio.run(
@@ -293,7 +297,7 @@ def test_link_message_matches_order_when_funpay_chat_ids_differ(monkeypatch):
     )
 
     lookup_args = database_calls[0][1]
-    assert lookup_args == (7, "987654", 100, "BuyerName", "users-100-200")
+    assert lookup_args == (7, "987654", 100, 200, "users-100-200", None)
     assert any(
         "SET chat_id=$3" in query and args[-1] == "987654"
         for query, args in database_calls

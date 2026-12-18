@@ -31,6 +31,7 @@ import miniapp_quick_replies as quick_replies
 import miniapp_profiles as profiles
 import miniapp_team_orders as team_orders
 import miniapp_plugin_pins as plugin_pins
+import miniapp_catalog as catalog
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -999,6 +1000,8 @@ async def start_dashboard(
     bot_token: str, db: Database, manager: RuntimeManager, port: int
 ) -> web.AppRunner:
     dashboard = Dashboard(bot_token, db, manager)
+    showcase = catalog.Showcase()
+    catalog_limits = OrderedDict()
 
     @web.middleware
     async def security_headers(request: web.Request, handler: Any) -> web.StreamResponse:
@@ -1009,7 +1012,7 @@ async def start_dashboard(
             "Content-Security-Policy": (
                 "default-src 'self'; script-src 'self' https://telegram.org; "
                 "img-src 'self' data: https://funpay.com https://*.funpay.com https://funpaycdn.com "
-                f"https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru {AVATAR_IMAGE_SOURCE} {CHAT_IMAGE_SOURCE}; "
+                f"https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru {AVATAR_IMAGE_SOURCE} {CHAT_IMAGE_SOURCE} https://sfunpay.com/s/; "
                 "base-uri 'none'; object-src 'none'; "
                 "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
             ),
@@ -1027,7 +1030,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
+        if name not in {"app.css", "app.js", "catalog.js", "catalog.css", "refined-controls.css", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 
@@ -1035,6 +1038,54 @@ async def start_dashboard(
         return web.Response(text="ok")
 
     app = web.Application(middlewares=[security_headers], client_max_size=6 * 1024**2)
+
+    async def close_catalog(_app):
+        await showcase.close()
+
+    app.on_cleanup.append(close_catalog)
+
+    async def public_catalog(request):
+        # A fresh Telegram identity limits the public proxy to visitors of the
+        # bot. This handler never resolves/uses any connected shop, cookie or
+        # guest grant, and performs no sale, order or other upstream mutation.
+        uid = dashboard.identity(request)["id"]
+        now = time.monotonic()
+        calls = catalog_limits.setdefault(uid, deque(maxlen=50))
+        catalog_limits.move_to_end(uid)
+        if len(catalog_limits) > 1024:
+            catalog_limits.popitem(last=False)
+        while calls and calls[0] <= now - 60:
+            calls.popleft()
+        if len(calls) >= 50:
+            return dashboard.response({"error":"Слишком много запросов. Повторите через минуту."}, 429)
+        calls.append(now)
+        try:
+            if request.content_length is not None and request.content_length > 8192:
+                raise ValueError
+            raw = bytearray()
+            async for chunk in request.content.iter_chunked(4096):
+                raw.extend(chunk)
+                if len(raw) > 8192:
+                    raise ValueError
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError, asyncio.IncompleteReadError):
+            return dashboard.response({"error":"Проверьте параметры каталога."}, 400)
+        try:
+            return dashboard.response(await showcase.query(body))
+        except catalog.Invalid as exc:
+            return dashboard.response({"error":str(exc)}, 400)
+        except catalog.Changed as exc:
+            return dashboard.response({"error":str(exc),"changed":True}, 409)
+        except catalog.Gone as exc:
+            return dashboard.response({"error":str(exc)}, 404)
+        except catalog.Unavailable as exc:
+            return dashboard.response({"error":str(exc)}, 502)
+        except Exception as exc:
+            logger.warning("Mini App showcase unavailable (%s)", type(exc).__name__)
+            return dashboard.response({"error":"Публичный каталог FunPay временно недоступен. Попробуйте позже."}, 502)
+
     async def skins(request):
         from bot import LIS_SKINS_PLUGIN_UUID
         slug = request.match_info.get("slug")
@@ -1068,6 +1119,7 @@ async def start_dashboard(
     app.router.add_get("/miniapp/{name}", asset)
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
+    app.router.add_post("/miniapp/api/showcase", public_catalog)
 
     app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation|profile|team-orders}", dashboard.api)
     app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise|profile|team-orders}", dashboard.shared_api)

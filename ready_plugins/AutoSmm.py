@@ -15,10 +15,12 @@ from urllib.parse import urlsplit
 
 import requests
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+from FunPayAPI.common.exceptions import MessageNotDeliveredError
+from ready_plugins import auto_smm_order as identities
 
 
 NAME = "AutoSmm"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -40,6 +42,8 @@ _futures: set[Future[Any]] = set()
 _running_job_ids: set[int] = set()
 _submitting_job_ids: set[int] = set()
 _refilling_job_ids: set[int] = set()
+_opening_orders: set[str] = set()
+_prompt_worker: Future[Any] | None = None
 
 
 def _markup(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
@@ -202,7 +206,11 @@ async def _ensure_schema() -> None:
         ALTER TABLE autosmm_jobs
             ADD COLUMN IF NOT EXISTS refill_id TEXT;
         ALTER TABLE autosmm_jobs
-            ADD COLUMN IF NOT EXISTS refill_status TEXT;
+            ADD COLUMN IF NOT EXISTS refill_status TEXT,
+            ADD COLUMN IF NOT EXISTS seller_id BIGINT,
+            ADD COLUMN IF NOT EXISTS prompt_state TEXT,
+            ADD COLUMN IF NOT EXISTS prompt_attempts INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS prompt_next_at TIMESTAMPTZ;
         """
     )
     await _db().execute(
@@ -413,6 +421,8 @@ def _status_label(status: str) -> str:
         "awaiting_link": "ожидается ссылка",
         "link_confirmation": "ожидается подтверждение",
         "submitted": "накрутка идёт",
+        "submitting": "заказ передаётся панели",
+        "submission_unknown": "проверьте заказ в панели вручную",
         "completed": "выполнен",
         "canceled": "отменён",
         "failed": "ошибка",
@@ -453,11 +463,17 @@ def _show_settings(chat_id: int) -> None:
                 if job["refill_status"]
                 else ""
             )
+            prompt = {
+                "pending": "; запрос ссылки в очереди",
+                "attempting": "; бот отправляет запрос ссылки",
+                "rejected": "; FunPay отклонил запрос ссылки",
+                "unknown": "; отправка запроса ссылки не подтверждена",
+            }.get(job.get("prompt_state"), "")
             lines.append(
                 f"• <code>#{html.escape(str(job['order_id']))}</code> — "
                 f"{html.escape(_status_label(str(job['status'])))}; "
                 f"{job['total_quantity']} шт.; "
-                f"SMM {html.escape(str(job['smm_status'] or '—'))}{refill}"
+                f"SMM {html.escape(str(job['smm_status'] or '—'))}{refill}{prompt}"
             )
     rows: list[list[tuple[str, str]]] = [
         [("✨ Массовое выставление с ИИ", "asm:bulk:menu")],
@@ -757,28 +773,35 @@ def _match_rule(description: str, rules: list[Any]) -> Any | None:
 
 
 def _normalize(text):
-    return " ".join(str(text or "").casefold().replace("\ufe0f", "").replace("\u200b", "").split())
+    return identities.normalized(text)
 
 
 def _titles(rule):
     marker = rule.get("marker") or ""
     if marker.startswith("{"):
-        values = json.loads(marker).values()
+        try:
+            data = json.loads(marker)
+            values = [data[k] for k in ("ru", "en") if isinstance(data.get(k), str)]
+        except (ValueError, AttributeError):
+            values = []
+        values = [*values, rule.get("lot_title")]
     else:
-        values = [rule["lot_title"]]
+        values = [rule.get("lot_title")]
     return {_normalize(value) for value in values}
 
 
-async def _insert_job(order: dict[str, Any], rule: Any) -> Any | None:
-    units = max(1, int(order.get("amount") or 1))
-    total = _calculate_total_quantity(int(rule["quantity_per_unit"]), units)
+async def _insert_job(order: dict[str, Any], rule: Any, total: int, failure: str | None) -> Any | None:
+    units = order["amount"]
     return await _db().fetchrow(
         """
         INSERT INTO autosmm_jobs
             (telegram_id, order_id, chat_id, chat_name, buyer_id, rule_id,
              lot_title, service_id, quantity_per_unit, purchased_units,
-             total_quantity, refill_enabled)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             total_quantity, refill_enabled, seller_id, status, error_text, prompt_state, prompt_next_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                CASE WHEN $14::TEXT IS NULL THEN 'awaiting_link' ELSE 'failed' END, $14,
+                CASE WHEN $14::TEXT IS NULL THEN 'pending' ELSE 'rejected' END,
+                CASE WHEN $14::TEXT IS NULL THEN NOW() END)
         ON CONFLICT (telegram_id, order_id) DO NOTHING
         RETURNING *
         """,
@@ -794,6 +817,8 @@ async def _insert_job(order: dict[str, Any], rule: Any) -> Any | None:
         units,
         total,
         bool(rule["refill_enabled"]),
+        order["seller_id"],
+        failure,
     )
 
 
@@ -815,6 +840,7 @@ async def _update_job(job_id: int, **values: Any) -> None:
         "refill_status",
         "status",
         "error_text",
+        "prompt_state",
     }
     values = {key: value for key, value in values.items() if key in allowed}
     if not values:
@@ -835,9 +861,11 @@ async def _update_job(job_id: int, **values: Any) -> None:
 
 
 async def _funpay_send(job: Any, text: str) -> None:
+    if job.get("seller_id") not in (None, _cardinal.account.id):
+        raise RuntimeError("Заказ относится к другому аккаунту FunPay")
     await asyncio.to_thread(
         _cardinal.account.send_message,
-        job["chat_id"],
+        int(job["chat_id"]) if str(job["chat_id"]).isdigit() else job["chat_id"],
         text,
         job["chat_name"],
     )
@@ -847,35 +875,51 @@ async def _notify_owner(text: str) -> None:
     await asyncio.to_thread(_cardinal.telegram.send_notification, text)
 
 
+async def _owner_notice(text: str) -> None:
+    try:
+        await _notify_owner(text)
+    except Exception as exc:
+        logger.warning("AutoSmm: уведомление владельцу не отправлено (%s)", type(exc).__name__)
+
+
+async def _buyer_notice(job: Any, text: str) -> None:
+    try:
+        await _funpay_send(job, text)
+    except Exception as exc:
+        logger.warning("AutoSmm: сообщение по %s не отправлено (%s)", job["order_id"], type(exc).__name__)
+
+
 async def _active_buyer_job(
     chat_id: str,
     buyer_id: int | None,
     chat_name: str | None,
     order_chat_id: str | None,
+    order_uid: str | None = None,
 ) -> Any | None:
-    normalized_name = (chat_name or "").strip() or None
+    if not identities.chat_node(chat_id) or not buyer_id:
+        return None
     job = await _db().fetchrow(
         """
-        SELECT * FROM autosmm_jobs
+        SELECT *, COUNT(*) OVER () AS active_count, array_agg(order_id) OVER () AS active_orders
+         FROM autosmm_jobs
          WHERE telegram_id=$1
-           AND (
-               chat_id=$2
-               OR ($3::BIGINT IS NOT NULL AND buyer_id=$3)
-               OR ($4::TEXT IS NOT NULL AND LOWER(chat_name)=LOWER($4))
-               OR ($5::TEXT IS NOT NULL AND chat_id=$5)
-           )
+           AND buyer_id=$3 AND (seller_id IS NULL OR seller_id=$4)
+           AND (chat_id=$2 OR chat_id=$5)
+           AND ($6::TEXT IS NULL OR order_id=$6)
            AND status IN ('awaiting_link', 'link_confirmation')
          ORDER BY created_at DESC LIMIT 1
         """,
         _telegram_id(),
         str(chat_id),
         buyer_id,
-        normalized_name,
+        _cardinal.account.id,
         order_chat_id,
+        order_uid,
     )
-    if job and str(job["chat_id"]) != str(chat_id):
+    if job and job.get("active_count", 1) == 1 and str(job["chat_id"]) != str(chat_id):
         await _update_job(int(job["id"]), chat_id=str(chat_id))
-        return await _job(int(job["id"]))
+        fresh = await _job(int(job["id"]))
+        return {**fresh, "active_count":1} if fresh else None
     return job
 
 
@@ -885,17 +929,14 @@ async def _active_refill_job(
     chat_name: str | None,
     order_chat_id: str | None,
 ) -> Any | None:
-    normalized_name = (chat_name or "").strip() or None
+    if not identities.chat_node(chat_id) or not buyer_id:
+        return None
     job = await _db().fetchrow(
         """
         SELECT * FROM autosmm_jobs
          WHERE telegram_id=$1
-           AND (
-               chat_id=$2
-               OR ($3::BIGINT IS NOT NULL AND buyer_id=$3)
-               OR ($4::TEXT IS NOT NULL AND LOWER(chat_name)=LOWER($4))
-               OR ($5::TEXT IS NOT NULL AND chat_id=$5)
-           )
+           AND buyer_id=$3 AND (seller_id IS NULL OR seller_id=$4)
+           AND (chat_id=$2 OR chat_id=$5)
            AND status='completed'
            AND refill_enabled=TRUE
            AND smm_order_id IS NOT NULL
@@ -904,7 +945,7 @@ async def _active_refill_job(
         _telegram_id(),
         str(chat_id),
         buyer_id,
-        normalized_name,
+        _cardinal.account.id,
         order_chat_id,
     )
     if job and str(job["chat_id"]) != str(chat_id):
@@ -1002,59 +1043,84 @@ async def _submit_job(job_id: int) -> None:
     if job_id in _submitting_job_ids:
         return
     _submitting_job_ids.add(job_id)
-    job: Any | None = None
     try:
         job = await _job(job_id)
-        if not job or job["status"] != "link_confirmation":
+        if not job or job["status"] != "link_confirmation" or not job["target_url"]:
+            return
+        seller = identities.positive_int(_cardinal.account.id)
+        if job.get("seller_id") not in (None, seller):
+            return
+        full = await _order_details(job["order_id"])
+        if not full:
+            await _buyer_notice(job, "FunPay временно недоступен. Попробуйте ещё раз отправить #да.")
+            return
+        if not identities.verified_paid(full, {"id": job["order_id"], "buyer_id":job["buyer_id"]}, seller):
+            await _owner_notice(f"⚠️ AutoSmm: заказ <code>#{job['order_id']}</code> больше не подтверждён как оплаченный.")
             return
         settings = await _settings()
-        result = await asyncio.to_thread(
-            _smm_request,
-            settings,
-            action="add",
-            service=int(job["service_id"]),
-            link=str(job["target_url"]),
-            quantity=int(job["total_quantity"]),
+        if not settings["api_token_enc"] or not settings["api_base_url"]:
+            await _owner_notice(f"⚠️ AutoSmm: не заполнены настройки для <code>#{job['order_id']}</code>.")
+            await _buyer_notice(job,"Автоматический запуск временно недоступен. Продавец проверит заказ.")
+            return
+        job = await _db().fetchrow(
+            """
+            UPDATE autosmm_jobs SET status='submitting', seller_id=$4, updated_at=NOW()
+             WHERE telegram_id=$1 AND id=$2 AND status='link_confirmation' AND target_url=$3
+               AND (seller_id IS NULL OR seller_id=$4) AND smm_order_id IS NULL
+             RETURNING *
+            """, _telegram_id(), job_id, job["target_url"], seller,
         )
-        smm_order_id = result.get("order")
-        if not smm_order_id:
-            raise RuntimeError("SMM API не вернул ID заказа")
-        await _update_job(
-            job_id,
-            smm_order_id=str(smm_order_id),
-            smm_status="Pending",
-            status="submitted",
-            error_text=None,
-        )
-        job = await _job(job_id)
-        await _funpay_send(
+        if not job:
+            return
+        try:
+            result = await asyncio.to_thread(
+                _smm_request, settings, action="add", service=int(job["service_id"]),
+                link=str(job["target_url"]), quantity=int(job["total_quantity"]),
+            )
+            smm_order_id = result.get("order")
+            if type(smm_order_id) not in (str, int) or not 1 <= len(str(smm_order_id).strip()) <= 128:
+                raise RuntimeError("SMM API не вернул ID заказа")
+            # Retain the provider ID even if the purchase was refunded while
+            # the request was in flight. Never revive a cancelled job.
+            submitted = await _db().fetchrow("""
+                UPDATE autosmm_jobs SET smm_order_id=$3, smm_status='Pending', updated_at=NOW(),
+                       status=CASE WHEN status='submitting' THEN 'submitted' ELSE status END
+                 WHERE telegram_id=$1 AND id=$2 AND smm_order_id IS NULL
+                 RETURNING *
+            """, _telegram_id(), job_id, str(smm_order_id))
+        except Exception as exc:
+            logger.warning("AutoSmm: результат создания #%s не подтверждён (%s)",
+                           job["order_id"], type(exc).__name__)
+            try:
+                await _db().execute("""
+                    UPDATE autosmm_jobs SET status='submission_unknown', updated_at=NOW(),
+                           error_text='Проверьте панель перед повтором'
+                     WHERE telegram_id=$1 AND id=$2 AND status='submitting'
+                """, _telegram_id(), job_id)
+            finally:
+                await _owner_notice(
+                    f"⚠️ AutoSmm: результат <code>#{job['order_id']}</code> не подтверждён. "
+                    "Проверьте SMM-панель перед повтором: бот запрос автоматически не повторит."
+                )
+                await _buyer_notice(job, "Запуск не удалось подтвердить. Продавец проверит заказ.")
+            return
+        if not submitted or submitted["status"] != "submitted":
+            await _owner_notice(f"⚠️ AutoSmm: статус <code>#{job['order_id']}</code> изменился при запуске. Проверьте панель.")
+            return
+        _spawn(_monitor_job(job_id))
+        await _buyer_notice(
             job,
-            "🚀 Накрутка начата.\n"
+            "Заказ передан на выполнение.\n"
             f"Ссылка: {job['target_url']}\n"
             f"Количество: {job['total_quantity']}\n"
             "Статус будет проверяться автоматически.",
         )
-        await _notify_owner(
+        await _owner_notice(
             "🚀 <b>AutoSmm запустил заказ</b>\n\n"
             f"FunPay: <code>#{html.escape(str(job['order_id']))}</code>\n"
-            f"SMM: <code>{html.escape(str(job['smm_order_id']))}</code>\n"
+            f"SMM: <code>{html.escape(str(smm_order_id))}</code>\n"
             f"Количество: <b>{job['total_quantity']}</b>"
         )
-        _spawn(_monitor_job(job_id))
-    except Exception as exc:
-        logger.exception("AutoSmm не создал SMM-заказ %s", job_id)
-        await _update_job(job_id, status="failed", error_text=str(exc)[:1000])
-        job = await _job(job_id)
-        if job:
-            await _funpay_send(
-                job,
-                "❌ Не удалось запустить накрутку. Продавец уже уведомлён и проверяет заказ.",
-            )
-            await _notify_owner(
-                "❌ <b>AutoSmm: ошибка создания заказа</b>\n\n"
-                f"FunPay: <code>#{html.escape(str(job['order_id']))}</code>\n"
-                f"Ошибка: <code>{html.escape(str(exc)[:500])}</code>"
-            )
     finally:
         _submitting_job_ids.discard(job_id)
 
@@ -1066,7 +1132,7 @@ async def _monitor_job(job_id: int) -> None:
     try:
         while True:
             job = await _job(job_id)
-            if not job or job["status"] != "submitted":
+            if not job or job["status"] != "submitted" or job.get("seller_id") not in (None, _cardinal.account.id):
                 return
             if not _cardinal.plugin_manager.is_enabled(_telegram_id(), UUID):
                 await asyncio.sleep(POLL_SECONDS)
@@ -1084,8 +1150,14 @@ async def _monitor_job(job_id: int) -> None:
                         f"⚠️ AutoSmm-задание <code>#{html.escape(str(job['order_id']))}</code> остановлено: FunPay {order_status}."
                     )
                     return
+                if job.get("seller_id") is None and not (
+                        getattr(full_order, "seller_id", None) == _cardinal.account.id
+                        and getattr(full_order, "buyer_id", None) == job["buyer_id"]):
+                    return
             except Exception:
                 logger.warning("Не проверен FunPay-заказ %s", job["order_id"], exc_info=True)
+                if job.get("seller_id") is None:
+                    return
             try:
                 settings = await _settings()
                 result = await asyncio.to_thread(
@@ -1134,31 +1206,182 @@ async def _monitor_job(job_id: int) -> None:
 
 
 async def _process_new_order(order: dict[str, Any]) -> None:
+    order_id = order["id"]
+    if order_id in _opening_orders or not identities.ORDER.fullmatch(order_id):
+        return
+    _opening_orders.add(order_id)
+    try:
+        await _open_order(order)
+    finally:
+        _opening_orders.discard(order_id)
+
+
+async def _order_details(order_id, attempt_delays=(0, 1, 3)):
+    # Read-only: FunPay's trade shortcut may omit the listing ID, omit the
+    # localized title, or contain extra fields and the quantity around it.
+    # Retry that read, never the provider add call.
+    for delay in attempt_delays:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            return await asyncio.to_thread(_cardinal.account.get_order, order_id,
+                                           include_review=False)
+        except Exception as exc:
+            logger.warning("AutoSmm: не получили данные заказа %s (%s)", order_id, type(exc).__name__)
+    return None
+
+
+def _matched_order_rule(order, full, rules):
+    direct, ambiguous = identities.offer_identity(full)
+    glimpsed = order.get("lot_id")
+    if ambiguous or order.get("lot_ambiguous") or (direct and glimpsed and direct != glimpsed):
+        return None
+    if direct or glimpsed:
+        exact = [r for r in rules if str(r["lot_id"]) == (direct or glimpsed)]
+        return exact[0] if len(exact) == 1 and exact[0]["enabled"] else None
+    summary = getattr(full, "short_description", None)
+    if not summary:
+        return None
+    marker = identities.MARK.search(identities.normalized(summary))
+    if marker:
+        exact = [r for r in rules if r.get("marker") == marker[0]]
+    else:
+        key = identities.title_key(summary)
+        exact = [r for r in rules if key in {identities.title_key(t) for t in _titles(r)}]
+    return exact[0] if len(exact) == 1 and exact[0]["enabled"] else None
+
+
+async def _open_order(order):
     rules = await _rules()
-    rule = _match_rule(str(order.get("description") or ""), rules)
+    if not order.get("buyer_id") or not any(rule["enabled"] for rule in rules):
+        return
+    if await _db().fetchrow(
+        "SELECT id FROM autosmm_jobs WHERE telegram_id=$1 AND order_id=$2",
+        _telegram_id(), order["id"],
+    ):
+        return
+    seller = identities.positive_int(_cardinal.account.id)
+    hinted = next((r for r in rules if str(r["lot_id"]) == order.get("lot_id")), None)
+    if order.get("lot_id") and (not hinted or not hinted["enabled"]):
+        return
+    probable = hinted or _match_rule(order.get("description", ""), rules)
+    full = await _order_details(order["id"])
+    if not full:
+        if probable:
+            await _owner_notice(f"⚠️ AutoSmm не смог проверить покупку <code>#{order['id']}</code> на FunPay. Обработайте заказ вручную.")
+        return
+    chat_id = identities.verified_paid(full, order, seller)
+    if not chat_id:
+        return
+    rule = _matched_order_rule(order, full, rules)
     if not rule:
+        if probable:
+            await _owner_notice(f"⚠️ AutoSmm не смог однозначно определить лот для <code>#{order['id']}</code>. Заказ не передан панели.")
         return
+    raw_amount = getattr(full, "amount", None)
+    units = identities.positive_int(raw_amount if raw_amount is not None else order.get("amount"))
+    if not units:
+        await _owner_notice(f"⚠️ AutoSmm: FunPay не вернул целое количество для <code>#{order['id']}</code>. Заказ не передан панели.")
+        return
+    order = {**order, "chat_id": chat_id, "seller_id": seller, "amount": units}
     settings = await _settings()
-    if not settings["api_token_enc"] or not settings["api_base_url"]:
-        await _notify_owner(
-            "❌ Получен заказ для AutoSmm, но общие настройки API не заполнены. "
-            f"Заказ: <code>#{html.escape(str(order['id']))}</code>"
-        )
+    try:
+        total = _calculate_total_quantity(int(rule["quantity_per_unit"]), units)
+    except (ValueError,TypeError):
+        await _owner_notice(f"⚠️ AutoSmm: проверьте количество для <code>#{order['id']}</code>. Заказ не передан панели.")
         return
-    job = await _insert_job(order, rule)
+    error, buyer_message = None, None
+    if not settings["api_token_enc"] or not settings["api_base_url"]:
+        error = "Не заполнены настройки SMM API"
+        buyer_message = "Заказ принят, но автоматический запуск недоступен. Продавец проверит заказ."
+    elif ((rule.get("min_units") is not None and total < rule["min_units"])
+          or (rule.get("max_units") is not None and total > rule["max_units"])):
+        error = "Количество вне лимита панели"
+        buyer_message = "Заказ принят, но количество вне лимитов услуги. Продавец проверит заказ."
+    job = await _insert_job(order, rule, total, error)
     if not job:
         return
-    if rule.get("min_units") and not rule["min_units"] <= job["total_quantity"] <= rule["max_units"]:
-        await _update_job(job["id"], status="failed", error_text="Количество вне лимита панели")
-        await _notify_owner(f"⚠️ Заказ #{html.escape(str(order['id']))} вне лимитов панели. Требуется ручная обработка.")
-        await _funpay_send(job, f"Допустимый заказ от {rule['min_units']} до {rule['max_units']} шт. Продавец уведомлён.")
+    if error:
+        await _owner_notice(f"⚠️ AutoSmm: заказ <code>#{order['id']}</code> требует ручной обработки. {error}.")
+        await _buyer_notice(job, buyer_message)
         return
-    await _funpay_send(
-        job,
-        "🔗 Отправьте ссылку для накрутки одним сообщением.\n\n"
-        f"Будет заказано: {job['total_quantity']} ("
-        f"{job['quantity_per_unit']} × {job['purchased_units']} шт. товара).",
+    await _send_opening_prompt(int(job["id"]))
+
+
+async def _send_opening_prompt(job_id):
+    job = await _db().fetchrow(
+        """
+        UPDATE autosmm_jobs SET prompt_state='attempting', prompt_attempts=prompt_attempts+1,
+                                updated_at=NOW()
+         WHERE telegram_id=$1 AND id=$2 AND seller_id=$3 AND status='awaiting_link'
+           AND prompt_state='pending' AND prompt_next_at<=NOW()
+         RETURNING *
+        """, _telegram_id(), job_id, _cardinal.account.id,
     )
+    if not job:
+        return
+    try:
+        await _funpay_send(
+            job,
+            f"Заказ #{job['order_id']} принят. Отправьте ссылку для выполнения одним сообщением.\n\n"
+            f"Количество: {job['total_quantity']} ({job['quantity_per_unit']} × {job['purchased_units']}).",
+        )
+    except Exception as exc:
+        # A known flood response explicitly rejected the write. A timeout,
+        # broken connection, or unspecified response might follow delivery.
+        rejected = isinstance(exc, MessageNotDeliveredError) and bool(exc.error_message)
+        if rejected and job["prompt_attempts"] < 3 and _is_flood_rejection(exc.error_message):
+            await _db().execute("""
+                UPDATE autosmm_jobs SET prompt_state='pending',
+                       prompt_next_at=NOW()+($3::int * INTERVAL '1 second')
+                 WHERE telegram_id=$1 AND id=$2 AND status='awaiting_link'
+                   AND prompt_state='attempting'
+            """, _telegram_id(), job_id, 30 * job["prompt_attempts"])
+            return
+        await _update_job(job_id, prompt_state="rejected" if rejected else "unknown")
+        await _owner_notice(f"⚠️ AutoSmm: не подтверждён запрос ссылки по <code>#{job['order_id']}</code>. Проверьте чат покупателя.")
+    else:
+        await _update_job(job_id, prompt_state="sent")
+
+
+def _is_flood_rejection(message):
+    return message in {
+        "Нельзя отправлять сообщения слишком часто.", "You cannot send messages too frequently.",
+        "Не можна надсилати повідомлення занадто часто.",
+        "Нельзя слишком часто отправлять сообщения разным пользователям.",
+        "You cannot message multiple users too frequently.",
+        "Не можна надто часто надсилати повідомлення різним користувачам.",
+    }
+
+
+async def _prompt_loop():
+    while True:
+        try:
+            if _cardinal.plugin_manager.is_enabled(_telegram_id(), UUID):
+                await _quarantine_interrupted()
+                rows = await _db().fetch("""
+                    SELECT id, order_id, buyer_id FROM autosmm_jobs WHERE telegram_id=$1 AND seller_id=$2
+                     AND status='awaiting_link' AND prompt_state='pending' AND prompt_next_at<=NOW()
+                     ORDER BY prompt_next_at LIMIT 10
+                """, _telegram_id(), _cardinal.account.id)
+                for row in rows:
+                    full = await _order_details(row["order_id"], attempt_delays=(0,))
+                    if full is None:
+                        await _db().execute("""
+                            UPDATE autosmm_jobs SET prompt_next_at=NOW()+INTERVAL '1 minute'
+                             WHERE telegram_id=$1 AND id=$2 AND prompt_state='pending'
+                        """, _telegram_id(), row["id"])
+                    elif identities.verified_paid(full, {"id":row["order_id"], "buyer_id":row["buyer_id"]},
+                                                   _cardinal.account.id):
+                        await _send_opening_prompt(row["id"])
+                    else:
+                        await _db().execute("""
+                            UPDATE autosmm_jobs SET prompt_state='rejected'
+                             WHERE telegram_id=$1 AND id=$2 AND prompt_state='pending'
+                        """, _telegram_id(), row["id"])
+        except Exception as exc:
+            logger.warning("AutoSmm: очередь сообщений временно недоступна (%s)", type(exc).__name__)
+        await asyncio.sleep(10)
 
 
 async def _process_funpay_message(message: dict[str, Any]) -> None:
@@ -1174,19 +1397,42 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
         if refill_job:
             await _request_refill(int(refill_job["id"]))
         return
-    job = await _active_buyer_job(
-        message["chat_id"],
-        message.get("buyer_id"),
-        message.get("chat_name"),
-        message.get("order_chat_id"),
-    )
+    args = (message["chat_id"], message.get("buyer_id"),
+            message.get("chat_name"), message.get("order_chat_id"))
+    command = re.fullmatch(r"#(да|изменить|ссылка)[ \t]+#?([A-Za-z0-9_-]{4,40})(?:[ \t]+(.+))?", text, re.I)
+    if command:
+        action, ident, remainder = command.groups()
+        lowered = "#" + action.casefold()
+        if (lowered == "#ссылка") != bool(remainder):
+            return
+        job = await _active_buyer_job(*args, order_uid=ident)
+        if remainder:
+            text = remainder.strip()
+    else:
+        ident = None
+        job = await _active_buyer_job(*args)
     if not job:
         return
+    if job.get("active_count", 1) > 1:
+        if lowered not in {"#да","#изменить"} and not text.startswith(("http://","https://")):
+            return
+        pending = [str(x) for x in job.get("active_orders",()) if identities.ORDER.fullmatch(str(x))][:6]
+        if pending:
+            # Use the verified current sender chat, not a row selected only
+            # to explain an ambiguity between the same buyer's own orders.
+            await _buyer_notice({**job,"chat_id":message["chat_id"]},
+                "У вас несколько активных заказов: "+", ".join("#"+uid for uid in pending)+
+                ". Укажите номер в команде: #ссылка "+pending[0]+" ссылка или #да "+pending[0]+".")
+        return
     if lowered == "#изменить":
-        await _update_job(job["id"], status="awaiting_link", target_url=None)
+        if not await _set_buyer_link(job, "awaiting_link", None):
+            return
         await _funpay_send(job, "Отправьте новую ссылку одним сообщением.")
         return
     if lowered == "#да" and job["status"] == "link_confirmation":
+        if job.get("seller_id") is not None and not ident:
+            await _buyer_notice(job,f"Для запуска подтвердите конкретный заказ: #да {job['order_id']}")
+            return
         await _submit_job(int(job["id"]))
         return
     if job["status"] not in {"awaiting_link", "link_confirmation"}:
@@ -1199,28 +1445,59 @@ async def _process_funpay_message(message: dict[str, Any]) -> None:
             f"❌ {exc}. Отправьте ссылку ещё раз.",
         )
         return
-    await _update_job(
-        job["id"], target_url=target_url, status="link_confirmation"
-    )
+    if not await _set_buyer_link(job, "link_confirmation", target_url):
+        return
+    suffix = " " + str(job["order_id"]) if job.get("seller_id") else ""
     await _funpay_send(
         job,
         f"Вы указали ссылку:\n{target_url}\n\n"
-        "Всё верно? Отправьте #да для запуска или #изменить, чтобы указать другую ссылку.",
+        f"Всё верно? Отправьте #да{suffix} для запуска или #изменить{suffix}, чтобы указать другую ссылку.",
     )
+
+
+async def _set_buyer_link(job, status, target_url):
+    return await _db().fetchrow("""
+        UPDATE autosmm_jobs SET status=$3,target_url=$4,updated_at=NOW()
+         WHERE telegram_id=$1 AND id=$2 AND status=$5
+           AND target_url IS NOT DISTINCT FROM $6
+           AND status IN ('awaiting_link','link_confirmation')
+         RETURNING id
+    """, _telegram_id(), job["id"], status, target_url, job["status"], job.get("target_url"))
 
 
 async def _resume_jobs() -> None:
     await _ensure_schema()
+    await _quarantine_interrupted()
     rows = await _db().fetch(
         """
         SELECT id FROM autosmm_jobs
-         WHERE telegram_id=$1 AND status='submitted'
+         WHERE telegram_id=$1 AND status='submitted' AND (seller_id IS NULL OR seller_id=$2)
          ORDER BY created_at
         """,
         _telegram_id(),
+        _cardinal.account.id,
     )
     for row in rows:
         _spawn(_monitor_job(int(row["id"])))
+
+
+async def _quarantine_interrupted():
+    # A previous process may have reached FunPay or the provider before
+    # dying. Do not replay ambiguous writes, including across restart.
+    rows = await _db().fetch("""
+        UPDATE autosmm_jobs
+           SET prompt_state=CASE WHEN prompt_state='attempting' THEN 'unknown' ELSE prompt_state END,
+               status=CASE WHEN status='submitting' THEN 'submission_unknown' ELSE status END
+         WHERE telegram_id=$1 AND seller_id=$2
+           AND (prompt_state='attempting' OR status='submitting')
+           AND updated_at < NOW()-INTERVAL '5 minutes'
+        RETURNING order_id
+    """, _telegram_id(), _cardinal.account.id)
+    if rows:
+        ids = ", ".join("#" + html.escape(row["order_id"]) for row in rows[:8])
+        more = f" и ещё {len(rows)-8}" if len(rows)>8 else ""
+        await _owner_notice("⚠️ AutoSmm: после перезапуска проверьте чат и SMM-панель по заказам "
+                            f"<code>{ids}</code>{more}. Не подтверждённые операции не повторены.")
 
 
 async def _process_order_status(order_id: str, status: str) -> None:
@@ -1230,10 +1507,12 @@ async def _process_order_status(order_id: str, status: str) -> None:
         """
         SELECT * FROM autosmm_jobs
          WHERE telegram_id=$1 AND order_id=$2
+           AND (seller_id IS NULL OR seller_id=$3)
            AND status NOT IN ('failed', 'canceled')
         """,
         _telegram_id(),
         order_id,
+        _cardinal.account.id,
     )
     if not job:
         return
@@ -1261,27 +1540,29 @@ def pre_init(cardinal: Any) -> None:
 
 
 def post_start(cardinal: Any) -> None:
-    global _cardinal
+    global _cardinal, _prompt_worker
     _cardinal = cardinal
     _spawn(_resume_jobs())
+    if _prompt_worker is None or _prompt_worker.done():
+        _prompt_worker = _spawn(_prompt_loop())
 
 
 def new_order(cardinal: Any, event: Any) -> None:
     order = event.order
-    status = getattr(getattr(order, "status", None), "name", "")
-    if status and status != "PAID":
+    if identities.status(order) != "PAID":
         return
+    lot_id, ambiguous = identities.offer_identity(order)
     _spawn(
         _process_new_order(
             {
                 "id": str(order.id),
                 "chat_id": str(order.chat_id),
                 "chat_name": str(order.buyer_username or "Покупатель"),
-                "buyer_id": int(order.buyer_id)
-                if getattr(order, "buyer_id", None)
-                else None,
+                "buyer_id": identities.positive_int(getattr(order, "buyer_id", None)),
                 "description": str(order.description or ""),
-                "amount": max(1, int(getattr(order, "amount", None) or 1)),
+                "amount": getattr(order, "amount", None),
+                "lot_id": lot_id,
+                "lot_ambiguous": ambiguous,
             }
         )
     )
@@ -1289,17 +1570,20 @@ def new_order(cardinal: Any, event: Any) -> None:
 
 def new_message(cardinal: Any, event: Any) -> None:
     message = event.message
+    if getattr(message, "author_id", None) == 0:
+        if purchase := identities.purchase_notice(message, cardinal.account.id):
+            _spawn(_process_new_order(purchase))
+        return
     if (
-        getattr(message, "author_id", None) in {0, cardinal.account.id}
+        getattr(message, "author_id", None) == cardinal.account.id
         or getattr(message, "by_bot", False)
         or getattr(message, "by_vertex", False)
     ):
         return
-    buyer_id = (
-        int(message.interlocutor_id)
-        if getattr(message, "interlocutor_id", None)
-        else None
-    )
+    buyer_id = identities.positive_int(getattr(message, "author_id", None))
+    expected_user = identities.positive_int(getattr(message, "interlocutor_id", None))
+    if not buyer_id or (expected_user and expected_user != buyer_id):
+        return
     order_chat_id = None
     if buyer_id:
         first_id, second_id = sorted((buyer_id, int(cardinal.account.id)))
@@ -1319,6 +1603,9 @@ def new_message(cardinal: Any, event: Any) -> None:
 
 def order_status_changed(cardinal: Any, event: Any) -> None:
     status = getattr(getattr(event.order, "status", None), "name", "")
+    if status == "PAID":
+        new_order(cardinal, event)
+        return
     _spawn(_process_order_status(str(event.order.id), status))
 
 

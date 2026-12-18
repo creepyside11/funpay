@@ -11,7 +11,8 @@
   const inboxParam = key => /^[1-9]\d{0,18}$/.test(params.get(key) || "") ? params.get(key) : null;
   let inboxTarget = !guest && !demo && telegram?.initData && inboxParam("inbox_account") && inboxParam("inbox_chat")
     ? {account:inboxParam("inbox_account"), shop:inboxParam("inbox_shop"), chat:inboxParam("inbox_chat")} : null;
-  const pageTitles = { overview: "Обзор", orders: "Заказы", lots: "Лоты", chats: "Чаты", plugins: "Плагины", bot: "Бот", access: "Доступ к аккаунту" };
+  const pageTitles = { overview: "Обзор", orders: "Заказы", lots: "Мои лоты", catalog: "Каталог", chats: "Чаты", plugins: "Плагины", bot: "Бот", access: "Доступ к аккаунту" };
+  const publicCatalog = window.FunpayCatalog?.create({demo,getAuth:()=>telegram?.initData});
   const labels = {
     paid: "Оплачен", closed: "Закрыт", refunded: "Возврат",
     partially_refunded: "Частичный возврат", unpaid: "Не оплачен",
@@ -2364,7 +2365,7 @@
         return {id:String(i),name,text,unread:i%2===0,time:i === 0 ? "14:18" : "14:05"};
       });
       plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin"].map((name,i) => ({
-        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.3.0","1.0.0","1.0.0"][i],
+        uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.4.0","1.0.0","1.0.0"][i],
         description:["Помощник покупателям выбранных лотов","Автоматические SMM-заказы","Ответ на команду #status","Массовое управление лотами"][i]
       }));
     }
@@ -2491,7 +2492,7 @@
     if (guest) {
       byId("guest-label").hidden = false;
       byId("guest-label").textContent = "Общий доступ" + (account ? " · " + account.name : "");
-      const allowedPages = {overview:true, orders:can("orders"), lots:can("lots"),
+      const allowedPages = {overview:true, orders:can("orders"), lots:can("lots"), catalog:true,
                             chats:can("chats"), plugins:false, bot:false, access:false};
       for (const anchor of document.querySelectorAll('a[href^="#"]')) {
         const page = anchor.getAttribute("href").slice(1);
@@ -2682,6 +2683,8 @@
 
   async function refresh() {
     if (fetching) return;
+    if (visiblePage === "catalog" && (data.state !== "loading" || !telegram?.initData) && !demo) return publicCatalog?.refresh();
+    if (visiblePage === "catalog" && demo && data.account) return publicCatalog?.refresh();
     if (visiblePage === "orders" && !guest && orderFilter === "confirmation" && data.account) return loadConfirmations(false,true);
     if (visiblePage === "access" && data.account) return loadAccess(true);
     if (demo) {
@@ -2729,7 +2732,7 @@
 
   function navigate() {
     const hash = location.hash.slice(1);
-    const permitted = !guest || hash === "overview" || (["orders","lots","chats"].includes(hash) && can(hash));
+    const permitted = !guest || ["overview","catalog"].includes(hash) || (["orders","lots","chats"].includes(hash) && can(hash));
     const page = Object.hasOwn(pageTitles, hash) && permitted ? hash : "overview";
     if (visiblePage === page) return;
     if (visiblePage === "chats" && page !== "chats") {
@@ -2739,6 +2742,7 @@
     listVersion++;
     const previousPage = visiblePage;
     visiblePage = page;
+    if (previousPage === "catalog" && page !== "catalog") publicCatalog?.hide();
     photoViewer.close();
     publicProfiles.close();
     if (byId("detail").open) byId("detail").close();
@@ -2757,9 +2761,11 @@
     if (page === "access") void loadAccess(true);
     else if (!accessRename?.busy) accessRename = null;
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;
+    if (page === "catalog") publicCatalog?.show();
     for (const link of document.querySelectorAll("[data-nav]")) {
       if (link.dataset.nav === (page === "access" ? "bot" : page)) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
+      link.classList.toggle("catalog-parent", page === "catalog" && link.dataset.nav === "lots");
     }
     byId("crumb").textContent = pageTitles[page];
     document.title = "FunPay · " + pageTitles[page];
@@ -2789,11 +2795,12 @@
     back.onClick(()=>{
       const top=[...stack].reverse().find(d=>d.open) || document.querySelector("dialog[open]");
       if (top) {top.close();return;}
+      if (visiblePage==="catalog" && publicCatalog?.back()) return;
       if (visiblePage==="overview") { sync(); return; }
       let next;
       while (trail.length && !next) {
         const prior=trail.pop();
-        if (prior!==visiblePage && (!guest || prior==="overview" || (["orders","lots","chats"].includes(prior)&&can(prior)))) next=prior;
+        if (prior!==visiblePage && (!guest || ["overview","catalog"].includes(prior) || (["orders","lots","chats"].includes(prior)&&can(prior)))) next=prior;
       }
       returning=next || (visiblePage==="access" ? "bot":"overview");
       location.replace("#"+returning);
