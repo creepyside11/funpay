@@ -13,11 +13,13 @@
   <link rel="stylesheet" href="/miniapp/catalog.css?v=1">
   <link rel="stylesheet" href="/miniapp/refined-controls.css?v=1">
   <link rel="stylesheet" href="/miniapp/desk-layout.css?v=1">
+  <link rel="stylesheet" href="/miniapp/agents.css?v=1">
   <script defer src="/miniapp/profiles.js?v=1"></script>
   <script defer src="/miniapp/photos.js?v=1"></script>
   <script defer src="/miniapp/ledger.js?v=workbench-1"></script>
   <script defer src="/miniapp/catalog.js?v=1"></script>
-  <script defer src="/miniapp/app.js?v=desk-1"></script>
+  <script defer src="/miniapp/agents.js?v=1"></script>
+  <script defer src="/miniapp/app.js?v=agents-1"></script>
 </head>
 <body>
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -349,10 +351,31 @@
             <div><h2>Аккаунт под твоим контролем</h2><p>Ссылка одноразовая, срок действия — 24 часа. Ключи, плагины и выдача доступов остаются у владельца.</p></div>
           </aside>
         </div>
+        <details id="agent-access">
+          <summary>Коды для ИИ-агентов</summary>
+          <p class="agent-muted">Отдельный код даёт полный доступ к панели выбранного аккаунта. Он работает до отзыва или замены. Коды управляются только из кабинета владельца.</p>
+          <p class="agent-muted">Код вводится только через защищённый машинный API. Не отправляйте его в ChatGPT или Telegram.</p>
+          <code id="agent-endpoint"></code>
+          <div class="agent-field" id="agent-account-wrap" hidden>
+            <label>Аккаунт FunPay<select id="agent-account"></select></label>
+            <button type="button" class="button button-primary" id="agent-create" disabled>Новый код</button>
+          </div>
+          <p class="agent-muted" id="agent-status" role="status" hidden></p>
+          <div id="agent-list"></div>
+          <details id="agent-activity-wrap" hidden><summary>Журнал действий</summary><ul id="agent-activity"></ul></details>
+        </details>
       </section>
       <p class="sr-only" id="feedback" aria-live="polite"></p>
     </main>
   </div>
+
+  <dialog id="agent-code-sheet" class="desk-sheet" aria-labelledby="agent-code-title">
+    <header class="desk-sheet-head">
+      <h2 id="agent-code-title">Новый код агента</h2>
+      <button type="button" class="icon-button" id="agent-code-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="desk-sheet-body" id="agent-code-body"></div>
+  </dialog>
 
   <dialog id="detail" class="detail" aria-labelledby="detail-title">
     <form method="dialog"><button class="icon-button detail-close" aria-label="Закрыть"><svg class="icon"><use href="#i-x"/></svg></button></form>

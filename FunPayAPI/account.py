@@ -819,7 +819,8 @@ class Account:
         return self.parse_chats_histories(chats_data, objects)
 
 
-    def upload_image(self, image: str | IO[bytes], type_: Literal["chat", "offer"] = "chat") -> int:
+    def upload_image(self, image: str | IO[bytes], type_: Literal["chat", "offer"] = "chat",
+                     *, allow_replay: bool = True) -> int:
         """
         Выгружает изображение на сервер FunPay для дальнейшей отправки в качестве сообщения.
         Для отправки изображения в чат рекомендуется использовать метод :meth:`FunPayAPI.account.Account.send_image`.
@@ -858,7 +859,8 @@ class Account:
             "content-type": m.content_type,
         }
         # file/addChatImage, file/addOfferImage
-        response = self.method("post", f"file/add{type_.title()}Image", headers, m)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", f"file/add{type_.title()}Image", headers, m, **options)
 
         if response.status_code == 400:
             try:
@@ -991,7 +993,7 @@ class Account:
     def send_image(self, chat_id: int, image: int | str | IO[bytes], chat_name: Optional[str] = None,
                    interlocutor_id: Optional[int] = None,
                    add_to_ignore_list: bool = True, update_last_saved_message: bool = False,
-                   leave_as_unread: bool = False) -> types.Message:
+                   leave_as_unread: bool = False, *, allow_replay: bool = True) -> types.Message:
         """
         Отправляет изображение в чат. Доступно только для личных чатов.
 
@@ -1024,14 +1026,16 @@ class Account:
         if not self.is_initiated:
             raise exceptions.AccountNotInitiatedError()
 
+        options = {} if allow_replay else {"allow_replay":False}
         if not isinstance(image, int):
-            image = self.upload_image(image, type_="chat")
+            image = self.upload_image(image, type_="chat", **options)
         result = self.send_message(chat_id, None, chat_name, interlocutor_id,
-                                   image, add_to_ignore_list, update_last_saved_message,
-                                   leave_as_unread)
+                                   image, add_to_ignore_list if allow_replay else False,
+                                   update_last_saved_message, leave_as_unread, **options)
         return result
 
-    def send_review(self, order_id: str, text: str, rating: Literal[1, 2, 3, 4, 5] = 5) -> str:
+    def send_review(self, order_id: str, text: str, rating: Literal[1, 2, 3, 4, 5] = 5,
+                    *, allow_replay: bool = True) -> str:
         """
         Отправляет / редактирует отзыв / ответ на отзыв.
 
@@ -1063,7 +1067,8 @@ class Account:
             "orderId": order_id
         }
 
-        response = self.method("post", "orders/review", headers, payload)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", "orders/review", headers, payload, **options)
         if response.status_code == 400:
             json_response = response.json()
             msg = json_response.get("msg")
@@ -1107,7 +1112,7 @@ class Account:
 
         return response.json().get("content")
 
-    def refund(self, order_id):
+    def refund(self, order_id, *, allow_replay: bool = True):
         """
         Оформляет возврат средств за заказ.
 
@@ -1128,7 +1133,8 @@ class Account:
             "csrf_token": self.csrf_token
         }
 
-        response = self.method("post", "orders/refund", headers, payload, raise_not_200=True)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", "orders/refund", headers, payload, raise_not_200=True, **options)
 
         if response.json().get("error"):
             raise exceptions.RefundError(response, response.json().get("msg"), order_id)
@@ -1213,7 +1219,7 @@ class Account:
         return json_response
 
     def raise_lots(self, category_id: int, subcategories: Optional[list[int | types.SubCategory]] = None,
-                   exclude: list[int] | None = None) -> int:
+                   exclude: list[int] | None = None, *, allow_replay: bool = True) -> int:
         """
         Поднимает все лоты всех подкатегорий переданной категории (игры).
 
@@ -1261,9 +1267,11 @@ class Account:
             "node_ids[]": [i.id for i in subcats]
         }
 
-        response = self.method("post", "lots/raise", headers, payload, raise_not_200=True)
+        options = {} if allow_replay else {"allow_replay":False}
+        response = self.method("post", "lots/raise", headers, payload, raise_not_200=True, **options)
         json_response = response.json()
-        logger.debug(f"Ответ FunPay (поднятие категорий): {json_response}.")  # locale
+        if allow_replay:
+            logger.debug(f"Ответ FunPay (поднятие категорий): {json_response}.")  # locale
         wait_time = json_response.get("wait")
         if not json_response.get("error") and not json_response.get("url"):
             return wait_time

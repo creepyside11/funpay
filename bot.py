@@ -74,7 +74,9 @@ from playerok_plugin_system import (
     playerok_ready_plugin_source,
     playerok_setting_label,
 )
-from funpay_lot_forms import LOT_TEXT_PAIRS, FormError, parse_lot_form, validate_field, choose_value, build_lot_payload
+from funpay_lot_forms import (
+    LOT_TEXT_PAIRS, FormError, parse_lot_form, validate_field, choose_value, build_lot_payload, validated_publication,
+)
 from lot_translation import TranslationError, translate_to_en
 from decimal import Decimal, InvalidOperation
 from plugin_system import PluginData, PluginManager, PluginValidationError
@@ -868,6 +870,8 @@ class Database:
         await self.execute(quick_reply_schema)
         from miniapp_plugin_pins import DB_SCHEMA as plugin_pin_schema
         await self.execute(plugin_pin_schema)
+        from miniapp_agent import DB_SCHEMA as agent_schema
+        await self.execute(agent_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
         await self.execute(chat_times.DB_SCHEMA)
         # A persistent rollout boundary must exist before a runner can see
@@ -3907,6 +3911,8 @@ class RuntimeManager:
         notify: bool = False,
         force: bool = True,
         runtime_override: AccountRuntime | None = None,
+        plugin_hooks: bool = True,
+        before_action=None,
     ) -> str:
         runtime = runtime_override or self.get(telegram_id)
         if not runtime:
@@ -3925,7 +3931,7 @@ class RuntimeManager:
             now = asyncio.get_running_loop().time()
             plugin_runtime = (
                 self.plugins.runtimes.get(telegram_id)
-                if self.get(telegram_id) is runtime
+                if plugin_hooks and self.get(telegram_id) is runtime
                 else None
             )
             for category_id, category in categories.items():
@@ -3934,6 +3940,8 @@ class RuntimeManager:
                 if not force and scheduled > now:
                     waits.append(max(int(scheduled - now), 1))
                     continue
+                if before_action is not None:
+                    await before_action()
                 try:
                     if plugin_runtime:
                         await self.plugins.dispatch(
@@ -3942,7 +3950,8 @@ class RuntimeManager:
                             plugin_runtime.adapter,
                             category,
                         )
-                    wait = await asyncio.to_thread(runtime.account.raise_lots, category_id)
+                    options = {} if before_action is None else {"allow_replay":False}
+                    wait = await asyncio.to_thread(runtime.account.raise_lots, category_id, **options)
                     wait = max(int(wait or 3600), 60)
                     waits.append(wait)
                     runtime.raise_schedule[category_id] = now + wait
@@ -3960,14 +3969,19 @@ class RuntimeManager:
                     wait = max(wait, 60)
                     waits.append(wait)
                     runtime.raise_schedule[category_id] = now + wait
-                    results.append(
-                        f"⏳ {category_name}: {clipped(exc.error_message or 'ещё рано', 160)}"
-                    )
+                    reason = clipped(exc.error_message or "ещё рано",160) if before_action is None else "отложено FunPay"
+                    results.append(f"⏳ {category_name}: {reason}")
                 except Exception as exc:
-                    logger.exception("Не удалось поднять категорию %s", category_id)
+                    if before_action is None:
+                        logger.exception("Не удалось поднять категорию %s", category_id)
+                    else:
+                        # The agent's write journal must not mark a partially
+                        # applied / uncertain external change as successful.
+                        raise RuntimeError("Результат поднятия лотов не подтверждён") from None
                     waits.append(300)
                     runtime.raise_schedule[category_id] = now + 300
-                    results.append(f"❌ {category_name}: {clipped(exc, 160)}")
+                    reason = clipped(exc,160) if before_action is None else "результат не подтверждён"
+                    results.append(f"❌ {category_name}: {reason}")
                 await asyncio.sleep(1)
 
             wait_seconds = min(waits, default=3600)
@@ -7157,17 +7171,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 await callback.answer("Сессия создания устарела", show_alert=True)
                 return
             try:
-                payload = build_lot_payload(form, funpay_payload_inputs(form, data.get("fp_chosen_params", {})))
-                # Translate failure cannot silently publish an empty English version.
-                for ru, en in LOT_TEXT_PAIRS.items():
-                    if en in form["controls"] and payload.get(ru) and not payload.get(en):
-                        raise FormError("Не заполнена английская версия: " + form["controls"][en]["label"] + ". Повторите перевод или измените поле.")
-                price = Decimal(str(payload.get("price", "0")).replace(",", "."))
-                if not price.is_finite() or price <= 0:
-                    raise FormError("Цена должна быть положительным числом.")
-                payload["price"] = str(price)
-                if payload.get("auto_delivery") and not str(payload.get("secrets") or "").strip():
-                    raise FormError("Для автовыдачи добавьте товары или выключите её.")
+                payload = validated_publication(form, funpay_payload_inputs(form, data.get("fp_chosen_params", {})))
             except (FormError, InvalidOperation, ValueError) as exc:
                 await callback.answer("Проверьте поля лота", show_alert=True)
                 await send_lot_preview(callback.message, state, html.escape(str(exc)))
@@ -7183,7 +7187,7 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
                 if fresh.get("unsupported"):
                     raise FormError("Форма FunPay изменилась. Откройте создание лота заново.")
                 chosen = data.get("fp_chosen_params", {})
-                payload = build_lot_payload(fresh, funpay_payload_inputs(fresh, chosen))
+                payload = validated_publication(fresh, funpay_payload_inputs(fresh, chosen))
                 for ru, en in LOT_TEXT_PAIRS.items():
                     if (chosen.get(en) and payload.get(en) != chosen[en]) or (
                         payload.get(ru) and en in fresh["controls"] and not payload.get(en)

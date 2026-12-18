@@ -912,6 +912,9 @@
     }
   }
   const publicProfiles = window.FunPayProfiles.mount({byId, element, avatar, icon, api, demo});
+  const agentAccess = window.FunPayAgentAccess.mount({
+    byId, element, demo, request:body=>api("agents",body), context:()=>data.account,
+  });
   const photoViewer = window.FunPayPhotos.mount({byId,demo});
   const ledger = window.FunPayTeamLedger.mount({
     byId, element, date:raw => dateLabel(raw,formatDate),
@@ -987,6 +990,7 @@
     byId("inbox-entry").replaceChildren();
     byId("inbox-entry").hidden = true;
     publicProfiles.close();
+    agentAccess.close();
     photoViewer.close();
     ledger.close();
     closeDeskSheets();
@@ -2549,7 +2553,7 @@
     syncInboxScope();
     const account = data.account;
     document.body.dataset.state = data.state;
-    byId("access-control").hidden = guest || !account;
+    byId("access-control").hidden = guest || (!account && data.state !== "disconnected");
     if (visiblePage === "access") void loadAccess();
     if (guest) {
       byId("guest-label").hidden = false;
@@ -2807,6 +2811,7 @@
     if (previousPage === "catalog" && page !== "catalog") publicCatalog?.hide();
     photoViewer.close();
     publicProfiles.close();
+    if (previousPage === "access") agentAccess.close();
     if (byId("detail").open) byId("detail").close();
     if (thread.open) thread.close();
     if (panel.open) panel.close();

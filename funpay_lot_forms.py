@@ -407,3 +407,21 @@ def build_lot_payload(form: Mapping[str, Any], chosen: Mapping[str, Any]) -> dic
         if value is not None and value != []:
             payload[name] = value
     return payload
+
+
+def validated_publication(form: Mapping[str, Any], chosen: Mapping[str, Any]) -> dict:
+    """Same validation for Telegram and a native Mini App publication."""
+    payload = build_lot_payload(form, chosen)
+    for ru, en in LOT_TEXT_PAIRS.items():
+        if en in form["controls"] and payload.get(ru) and not payload.get(en):
+            raise FormError("Не заполнена английская версия: " + form["controls"][en]["label"] + ".")
+    try:
+        price = Decimal(str(payload.get("price", "0")).replace(",", "."))
+        if not price.is_finite() or price <= 0:
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        raise FormError("Цена должна быть положительным числом.") from None
+    if payload.get("auto_delivery") and not str(payload.get("secrets") or "").strip():
+        raise FormError("Для автовыдачи добавьте товары или выключите её.")
+    payload["price"] = str(price)
+    return payload

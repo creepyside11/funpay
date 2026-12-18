@@ -32,6 +32,8 @@ import miniapp_profiles as profiles
 import miniapp_team_orders as team_orders
 import miniapp_plugin_pins as plugin_pins
 import miniapp_catalog as catalog
+import miniapp_agent as agents
+import miniapp_agent_actions as agent_actions
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -309,7 +311,7 @@ def message_data(message, account_id):
             "day": chat_times.message_day(getattr(message, "sent_at", None))}
 
 
-def edit_lot(account, lot_id, body):
+def edit_lot(account, lot_id, body, *, before_write=None):
     """Update only editable fields on a fresh copy. Never serialize delivery secrets."""
     lots = account.get_user(account.id).get_lots()
     if not any(lot.id == lot_id and lot.subcategory.type.name == "COMMON" for lot in lots):
@@ -342,7 +344,11 @@ def edit_lot(account, lot_id, body):
         elif not isinstance(value, str) or len(value) > 12000:
             raise ControlError("Проверьте текст объявления.")
         setattr(fields, key, value)
-    account.save_lot(fields)
+    if before_write is None:
+        account.save_lot(fields)
+    else:
+        before_write()
+        account.save_lot(fields,allow_replay=False)
     return {"ok": True}
 
 
@@ -786,7 +792,7 @@ class Dashboard:
                 pass  # The Account cache and database will be available on the next refresh.
         return known
 
-    async def perform(self, uid, runtime, action, body, *, show_deals=True):
+    async def perform(self, uid, runtime, action, body, *, show_deals=True, agent_guard=None):
         if action == "profile":
             return await self.public_profile(runtime, body)
         if action == "team-orders":
@@ -799,7 +805,9 @@ class Dashboard:
                     return await team_orders.ledger_owned(self.db, uid, runtime.account_key, body)
                 if body.get("operation") == "set":
                     return await team_orders.set_owned(
-                        self.db, uid, runtime, body, lambda: self.manager.get(uid) is runtime
+                        self.db, uid, runtime, body, (lambda: self.manager.get(uid) is runtime)
+                        if agent_guard is None else (lambda: self.manager.funpay_account_runtimes.get(runtime.account_key) is runtime),
+                        **({"before_write": agent_guard} if agent_guard is not None else {}),
                     )
                 raise ValueError("Неизвестное действие команды.")
             except ValueError as exc:
@@ -808,6 +816,8 @@ class Dashboard:
             if runtime.telegram_id != uid:
                 raise ControlError("Шаблоны доступны владельцу аккаунта.")
             try:
+                if agent_guard is not None and body.get("operation") in ("save", "delete"):
+                    await agent_guard()
                 return await quick_replies.perform(self.db, uid, runtime.account_key, body)
             except ValueError as exc:
                 raise ControlError(str(exc)) from exc
@@ -841,6 +851,8 @@ class Dashboard:
                 if not isinstance(uuid, str) or uuid not in active.plugins:
                     raise ControlError("Закреплять можно только установленные плагины.")
                 try:
+                    if agent_guard is not None:
+                        await agent_guard()
                     await plugin_pins.set_pin(self.db, uid, runtime.account_key, uuid, value)
                 except ValueError as exc:
                     raise ControlError(str(exc)) from exc
@@ -868,7 +880,14 @@ class Dashboard:
             return result
         account = runtime.account
         if action == "lot":
-            result = await asyncio.to_thread(edit_lot, account, positive_id(body.get("lot")), body)
+            if agent_guard is None:
+                result = await asyncio.to_thread(edit_lot, account, positive_id(body.get("lot")), body)
+            else:
+                loop = asyncio.get_running_loop()
+                def before_write():
+                    asyncio.run_coroutine_threadsafe(agent_guard(), loop).result(timeout=5)
+                result = await asyncio.to_thread(edit_lot, account, positive_id(body.get("lot")), body,
+                                                 before_write=before_write)
             if result.get("ok"):
                 self.market_cache.pop((id(runtime), "lots"), None)
             return result
@@ -924,7 +943,11 @@ class Dashboard:
                 text = body.get("text")
                 if not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
                     raise ControlError("Введите от 1 до 4000 символов.")
-                sent = await asyncio.to_thread(account.send_message, chat_id, text.strip(), chat.name)
+                options = {}
+                if agent_guard is not None:
+                    await agent_guard()
+                    options = {"allow_replay":False,"add_to_ignore_list":False}
+                sent = await asyncio.to_thread(account.send_message, chat_id, text.strip(), chat.name, **options)
             else:
                 try:
                     image = base64.b64decode(body.get("image", ""), validate=True)
@@ -932,7 +955,15 @@ class Dashboard:
                     image = b""
                 if not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or len(image) > 4 * 1024**2:
                     raise ControlError("Выберите PNG или JPEG до 4 МБ.")
-                sent = await asyncio.to_thread(account.send_image, chat_id, io.BytesIO(image), chat.name)
+                options = {}
+                if agent_guard is not None:
+                    await agent_guard()
+                    options = {"allow_replay":False}
+                    media = await asyncio.to_thread(account.upload_image,io.BytesIO(image),type_="chat",allow_replay=False)
+                    await agent_guard()
+                else:
+                    media = io.BytesIO(image)
+                sent = await asyncio.to_thread(account.send_image, chat_id, media, chat.name, **options)
             result = message_data(sent, account.id)
             if action == "image":
                 result["has_image"] = True
@@ -996,11 +1027,302 @@ class Dashboard:
         )
 
 
+AGENT_ROUTES = frozenset({
+    "snapshot","showcase","orders","chats","history","send","image","profile","lot","lot-create",
+    "order","refund","raise","settings","confirmation","team-orders","quick-replies","plugins","plugin","access",
+    "statistics","review-reply",
+})
+
+
+class AgentRevoked(RuntimeError):
+    pass
+
+
+class AgentAPI:
+    def __init__(self, dashboard, showcase):
+        self.dashboard = dashboard
+        self.showcase = showcase
+        self.store = agents.Store(dashboard.db)
+        self.limits = agents.Limits()
+        self.prune_at = 0
+        try:
+            self.boundary = agents.Boundary.configured()
+        except ValueError:
+            self.boundary = None
+            logger.warning("Mini App Agent API disabled: invalid HTTPS ingress configuration")
+
+    def reply(self, body, status=200):
+        response = self.dashboard.response(body,status)
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return response
+
+    async def management(self, request):
+        try:
+            uid = self.dashboard.identity(request)["id"]
+        except web.HTTPUnauthorized:
+            return self.reply({"error":"telegram_auth"},401)
+        if self.boundary is None:
+            return self.reply({"available":False})
+        if (not self.boundary.secure(request) or request.query_string
+                or request.headers.getall("Origin",[]) not in ([],[self.boundary.origin])):
+            return self.reply({"error":"Для управления кодами нужен защищённый кабинет."},403)
+        try:
+            body = await self.document(request,8192)
+            if body.get("operation") == "accounts":
+                rows = await self.dashboard.db.fetch("""
+                    SELECT id,label FROM marketplace_accounts WHERE telegram_id=$1
+                      AND marketplace='funpay' AND enabled ORDER BY created_at,id
+                """,uid)
+                return self.reply({"available":True,"endpoint":self.boundary.origin+"/agent/v1/",
+                                   "accounts":[{"id":str(row["id"]),"name":row["label"]} for row in rows]})
+            selected = positive_id(body.get("subject"))
+            shop = await self.dashboard.db.fetchrow("""
+                SELECT telegram_id,external_id FROM marketplace_accounts WHERE telegram_id=$1
+                  AND id=$2 AND marketplace='funpay' AND enabled
+            """,uid,selected)
+            if not shop or shop["telegram_id"] != uid:
+                return self.reply({"error":"Аккаунт недоступен."},403)
+            result = await self.store.change(uid,selected,shop["external_id"],body)
+            return self.reply({"available":True,**result})
+        except (ControlError,agents.Invalid) as exc:
+            return self.reply({"error":str(exc)},400)
+        except Exception as exc:
+            logger.warning("Agent credential management unavailable (%s)",type(exc).__name__)
+            return self.reply({"error":"Операция не подтверждена. Проверьте список кодов."},502)
+
+    @staticmethod
+    async def document(request, limit):
+        if request.content_type != "application/json" or (request.content_length or 0) > limit:
+            raise agents.Invalid("Ожидается небольшой JSON-объект.")
+        raw = bytearray()
+        async for chunk in request.content.iter_chunked(8192):
+            raw.extend(chunk)
+            if len(raw) > limit:
+                raise agents.Invalid("JSON превышает допустимый размер.")
+        def pairs(values):
+            result = dict(values)
+            if len(result) != len(values):
+                raise agents.Invalid("Ключи JSON не должны повторяться.")
+            return result
+        try:
+            body = json.loads(raw,object_pairs_hook=pairs)
+            if not isinstance(body,dict) or agents.CODE_IN_TEXT.search(agents.canonical(body)):
+                raise ValueError
+        except (ValueError,TypeError,RecursionError):
+            raise agents.Invalid("Проверьте JSON. Не помещайте код агента в данные запроса.") from None
+        return body
+
+    def runtime(self, principal):
+        runtime = self.dashboard.manager.funpay_account_runtimes.get(principal.account_id)
+        if (not runtime or runtime.telegram_id != principal.owner_id or runtime.account_key != principal.account_id
+                or str(runtime.account.id) != principal.seller_id or runtime.stop_event.is_set()):
+            return None
+        return runtime
+
+    async def guard(self, principal, runtime):
+        if self.runtime(principal) is not runtime or not await self.store.current(principal):
+            raise AgentRevoked
+
+    @staticmethod
+    def redact(value):
+        if isinstance(value,str):
+            return agents.CODE_IN_TEXT.sub("[код скрыт]",value)
+        if isinstance(value,list):
+            return [AgentAPI.redact(item) for item in value]
+        if isinstance(value,dict):
+            return {AgentAPI.redact(key):AgentAPI.redact(item) for key,item in value.items()}
+        return value
+
+    @staticmethod
+    def forbidden(action,body):
+        if (action=="settings" and body) or (action=="access" and body!={"operation":"list"}):
+            return True
+        if action=="plugin" and body.get("action")!="pin":
+            # Installation, toggling and arbitrary plugin callbacks can
+            # affect the entire bot/other shops or reach Telegram directly.
+            return True
+        if action=="quick-replies" and body.get("operation") not in ("list","save","delete"):
+            return True
+        return bool({"account","guest","owner_id","seller_id","target","subject"} & set(body))
+
+    async def dispatch(self, principal, runtime, action, body):
+        dash = self.dashboard
+        uid = principal.owner_id
+        if action=="snapshot":
+            part = body.get("part","summary")
+            if set(body)-{"part"} or part not in ("summary","orders","lots","both"):
+                raise agents.Invalid("Выберите сводку, заказы или лоты.")
+            account = runtime.account
+            result = {"account":{"id":principal.seller_id,"name":account.username or runtime.account_label,
+                                 "balance":account.total_balance,"currency":getattr(account.currency,"name",None),
+                                 "active_sales":account.active_sales},"state":"connected"}
+            for name in ("orders","lots"):
+                if part in (name,"both"):
+                    result.update(await dash.market_data(runtime,name))
+            return result
+        if action=="showcase":
+            return await self.showcase.query(body)
+        if action=="statistics":
+            days = body.get("days",7)
+            if set(body)-{"days"} or type(days) is not int or days not in (0,1,7,30,90,365):
+                raise agents.Invalid("Выберите период: 1, 7, 30, 90, 365 дней или 0 (всё время).")
+            page = await dash.market_data(runtime,"orders")
+            if not isinstance(page.get("orders"),list):
+                raise ControlError("Данные о продажах временно недоступны.")
+            since = datetime.now(timezone.utc)-timedelta(days=days) if days else datetime.min.replace(tzinfo=timezone.utc)
+            chosen = [o for o in page["orders"] if datetime.fromisoformat(o["date"])>=since]
+            closed = [o for o in chosen if o["status"]=="closed"]
+            revenue = {}
+            for sale in closed:
+                revenue[sale["currency"]] = revenue.get(sale["currency"],0)+(sale["price"] or 0)
+            return {"days":days,"orders":len(chosen),"closed":len(closed),
+                    "paid":sum(o["status"]=="paid" for o in chosen),
+                    "refunds":sum("refund" in o["status"] for o in chosen),
+                    "buyers":len({o["buyer"] for o in chosen if o["buyer"]}),"revenue":revenue,
+                    "partial":bool(page.get("orders_skipped") or (page.get("next_cursor") and len(chosen)==len(page["orders"])))}
+        if action in ("order","lot-create","refund"):
+            return await agent_actions.prepare(dash.secret,principal,action,runtime,body)
+        if action=="review-reply":
+            if set(body)!={"order","text"} or not isinstance(body["text"],str) or not 1<=len(body["text"].strip())<=999:
+                raise agents.Invalid("Введите ответ на отзыв до 999 символов.")
+            account = runtime.account
+            order = await asyncio.to_thread(agent_actions.sold_order,account,body["order"],include_review=True)
+            if not getattr(order,"review",None) or getattr(order.review,"hidden",True):
+                raise agents.Invalid("Доступный отзыв покупателя не найден в выбранном магазине.")
+            from bot import normalize_review_reply, render_template
+            text = normalize_review_reply(render_template(body["text"],order=order,review=order.review,account=account))
+            if not text:
+                raise agents.Invalid("Ответ не может быть пустым.")
+            await self.guard(principal,runtime)
+            await asyncio.to_thread(account.send_review,order.id,text,allow_replay=False)
+            return {"ok":True,"order":order.id}
+        if action=="raise":
+            if body != {"confirm":True}:
+                raise agents.Invalid("Подтвердите поднятие лотов.")
+            from miniapp_controls import plain
+            return {"message":plain(await dash.manager.raise_lots_now(
+                uid,notify=False,runtime_override=runtime,plugin_hooks=False,
+                before_action=lambda:self.guard(principal,runtime)))}
+        return await dash.perform(uid,runtime,action,body,agent_guard=lambda:self.guard(principal,runtime))
+
+    async def invoke(self, request):
+        boundary = self.boundary
+        error = lambda message,status: self.reply({"error":message},status)
+        if (boundary is None or not boundary.secure(request) or request.query_string or "Origin" in request.headers
+                or "Cookie" in request.headers or "Sec-Fetch-Site" in request.headers):
+            return error("Требуется отдельный защищённый API-клиент.",403)
+        if not self.limits.entry(boundary.peer(request),not request.secure):
+            response = error("Слишком много запросов. Повторите через минуту.",429)
+            response.headers["Retry-After"] = "60"
+            return response
+        action = request.match_info.get("action","")
+        key_hash = None
+        started = None
+        label = "unknown"
+        try:
+            auth = request.headers.getall("Authorization",[])
+            principal = await self.store.authenticate(auth[0]) if len(auth)==1 else None
+            if principal is None:
+                return error("Код недействителен.",401)
+            if not self.limits.approved(principal.ident):
+                response = error("Слишком много запросов. Повторите через минуту.",429)
+                response.headers["Retry-After"] = "60"
+                return response
+            now = time.monotonic()
+            if now >= self.prune_at:
+                self.prune_at = now + 3600
+                try:
+                    await self.store.trim_audit()
+                except Exception:
+                    logger.info("Agent audit retention temporarily unavailable")
+            if action not in AGENT_ROUTES:
+                await self.store.log(principal,"denied","denied")
+                return error("Действие недоступно через машинный API.",403)
+            body = await self.document(request,6*1024**2 if action=="image" else 65536)
+            label = action
+            if self.forbidden(action,body):
+                await self.store.log(principal,action,"denied")
+                return error("Это действие требует входа владельца через Telegram.",403)
+            runtime = self.runtime(principal)
+            if runtime is None:
+                return error("Привязанный аккаунт сейчас отключён.",503)
+            lock = self.dashboard.locks.setdefault(principal.owner_id,asyncio.Lock())
+            if lock.locked():
+                return error("Аккаунт выполняет другую операцию. Повторите позже.",429)
+            async with lock:
+                await self.guard(principal,runtime)
+                native_commit = ((action=="lot-create" and body.get("operation")=="publish")
+                                 or (action=="refund" and body.get("operation")=="commit"))
+                write = (native_commit or action in ("send","image","raise","plugin","review-reply")
+                         or (action=="lot" and "changes" in body)
+                         or (action=="team-orders" and body.get("operation")=="set")
+                         or (action=="quick-replies" and body.get("operation")!="list"))
+                token, handler = None, None
+                if write:
+                    if native_commit:
+                        label = action + ".commit"
+                    keys = request.headers.getall("Idempotency-Key",[])
+                    if len(keys)!=1:
+                        raise agents.Invalid("Для записи укажите один Idempotency-Key.")
+                    key_hash,payload_hash = self.store.write_hashes(label,keys[0],body)
+                    prior = await self.store.previous(principal,key_hash,payload_hash)
+                    if prior:
+                        await self.guard(principal,runtime)
+                        if prior=="done":
+                            return self.reply({"ok":True,"replayed":True})
+                        return error("Операция уже запрашивалась. Проверьте результат перед повтором.",409)
+                    if native_commit:
+                        token,handler = await self.dispatch(principal,runtime,action,body)
+                    state,key_hash = await self.store.reserve(principal,label,keys[0],body,token)
+                    if state=="revoked":
+                        raise AgentRevoked
+                    if state=="done":
+                        await self.guard(principal,runtime)
+                        return self.reply({"ok":True,"replayed":True})
+                    if state!="reserved":
+                        return error("Операция уже запрашивалась. Проверьте результат перед повтором.",409)
+                    started = principal
+                await self.guard(principal,runtime)
+                result = await handler() if handler else await self.dispatch(principal,runtime,action,body)
+                if started:
+                    await self.store.finish(principal,label,key_hash,"done")
+                    started = None
+                elif not await self.store.log(principal,label,"done"):
+                    raise AgentRevoked
+                await self.guard(principal,runtime)
+            return self.reply(self.redact(result))
+        except AgentRevoked:
+            if started:
+                await self.note_unknown(started,label,key_hash)
+            return error("Код отозван или привязка аккаунта изменилась.",401)
+        except (agents.Invalid,ControlError,catalog.Invalid,agent_actions.FormError) as exc:
+            if started:
+                await self.note_unknown(started,label,key_hash)
+            return error(self.redact(str(exc)),400)
+        except catalog.Gone:
+            return error("Предложение недоступно.",404)
+        except catalog.Changed:
+            return self.reply({"error":"Витрина изменилась. Откройте её заново.","changed":True},409)
+        except Exception as exc:
+            if started:
+                await self.note_unknown(started,label,key_hash)
+            logger.warning("Agent operation failed (%s, %s)",label,type(exc).__name__)
+            return error("Результат не подтверждён. Проверьте его перед повтором.",502)
+
+    async def note_unknown(self, principal, label, key_hash):
+        try:
+            await self.store.finish(principal,label,key_hash,"unknown")
+        except Exception:
+            logger.warning("Agent operation journal temporarily unavailable")
+
+
 async def start_dashboard(
     bot_token: str, db: Database, manager: RuntimeManager, port: int
 ) -> web.AppRunner:
     dashboard = Dashboard(bot_token, db, manager)
     showcase = catalog.Showcase()
+    machine = AgentAPI(dashboard,showcase)
     catalog_limits = OrderedDict()
 
     @web.middleware
@@ -1030,7 +1352,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "catalog.js", "catalog.css", "refined-controls.css", "desk-layout.css", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
+        if name not in {"app.css", "app.js", "catalog.js", "catalog.css", "refined-controls.css", "desk-layout.css", "agents.css", "agents.js", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 
@@ -1120,6 +1442,8 @@ async def start_dashboard(
     app.router.add_get("/health", health)
     app.router.add_post("/miniapp/api/snapshot", dashboard.snapshot)
     app.router.add_post("/miniapp/api/showcase", public_catalog)
+    app.router.add_post("/miniapp/api/agents", machine.management)
+    app.router.add_post("/agent/v1/{action:[a-z-]{1,32}}", machine.invoke)
 
     app.router.add_post("/miniapp/api/{action:orders|chats|history|send|image|plugin|plugins|menu|settings|switch|lot|access|quick-replies|confirmation|profile|team-orders}", dashboard.api)
     app.router.add_post("/miniapp/api/shared/{action:snapshot|orders|chats|history|send|image|menu|lot|raise|profile|team-orders}", dashboard.shared_api)

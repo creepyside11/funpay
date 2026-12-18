@@ -223,7 +223,7 @@ def verify_sale(account, ref):
             and str(getattr(order, "seller_id", "")) == str(account.id))
 
 
-async def set_owned(db, owner, runtime, payload, is_current):
+async def set_owned(db, owner, runtime, payload, is_current, *, before_write=None):
     ref = order_id(payload.get("order_id"))
     ident, paid, version = payload.get("assignee_id"), payload.get("paid"), payload.get("version")
     if ("assignee_id" not in payload or type(paid) is not bool
@@ -245,6 +245,8 @@ async def set_owned(db, owner, runtime, payload, is_current):
     names = {member["guest_id"]: member_name(member["guest_id"], member.get("alias"), member["guest_name"]) for member in members}
     if not is_current():
         raise ValueError("Аккаунт изменился. Обновите список заказов.")
+    if before_write is not None:
+        await before_write()
     row = await db.fetchrow(SAVE, runtime.account_key, owner, ref, ident, paid, version, str(runtime.account.id))
     if not row:
         raise ValueError("Назначение изменилось или участник недоступен. Обновите список. "

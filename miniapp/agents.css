@@ -1,0 +1,25 @@
+#agent-access {margin-top:16px;border:1px solid #375476;background:#152338;border-radius:14px;padding:13px 15px}
+#agent-access > summary {cursor:pointer;min-height:44px;display:flex;align-items:center;gap:9px;font-weight:720;color:#e5f1ff}
+#agent-access > summary::before {content:"›";display:inline-block;font-size:23px;color:#a6ceff}
+#agent-access[open] > summary::before {transform:rotate(90deg)}
+#agent-access .agent-muted,#agent-code-sheet .agent-muted {color:#b4cbe6;font-size:13px;line-height:1.55}
+#agent-access .agent-field {display:grid;grid-template-columns: minmax(0,1fr) auto;gap:8px;align-items:end;margin:12px 0}
+#agent-access .agent-field > label,#agent-code-sheet .agent-form > label {display:grid;gap:6px;min-width:0;font-size:13px;font-weight:630}
+#agent-access select,#agent-code-sheet input:not([type=checkbox]) {min-height:44px;width:100%;font-size:16px;padding:8px;background:#101b2c;color:#edf6ff;border:1px solid #557193;border-radius:8px}
+#agent-endpoint {overflow-wrap:anywhere;user-select:all;color:#b9daff;font-size:12px}
+#agent-list {display:grid;gap:7px;margin:12px 0}
+#agent-access .agent-card {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:7px;padding:8px;border:1px solid #3c597b;border-radius:8px}
+#agent-access .agent-card-label {display:grid;gap:4px;overflow-wrap:anywhere}
+#agent-access .agent-card-label small {color:#bdd3ec}
+#agent-access .agent-actions {display:flex;flex-wrap:wrap;gap:6px}
+#agent-access .agent-actions button {min-height:44px;padding-inline:9px}
+#agent-activity {padding-inline-start:20px;display:grid;gap:8px}
+#agent-activity li > span {display:block;color:#b4cbe6;font-size:12px}
+#agent-code-sheet .agent-form {display:grid;gap:12px}
+#agent-code-sheet .agent-ack {display:flex !important;min-height:44px;align-items:center}
+#agent-code-sheet .agent-ack input {width:18px;height:18px;flex:none}
+#agent-code-sheet .agent-warning {color:#faded0;background:#392c33;border:1px solid #79565a;padding:9px 10px;border-radius:8px;font-size:13px;line-height:1.5}
+#agent-code-sheet .agent-secret {display:block;user-select:all;overflow-wrap:anywhere;padding:10px;border:1px solid #557193;border-radius:9px;background:#101b2c;margin:12px 0;font:14px monospace}
+@media(max-width:410px) {
+  #agent-access .agent-field,#agent-access .agent-card {grid-template-columns:minmax(0,1fr)}
+}
