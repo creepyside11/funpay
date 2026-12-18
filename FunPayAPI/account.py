@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, Any, Optional, IO
 
 import FunPayAPI.common.enums
 from FunPayAPI.common.utils import parse_currency, RegularExpressions, strip_invisible_suffix
+from .common.chat_times import RecentChatClocks, bookmark_clock
 from .common.chat_media import extract_avatar, extract_chat_image
 from .types import PaymentMethod, CalcResult
 
@@ -129,6 +130,7 @@ class Account:
 
         self.__initiated: bool = False
 
+        self.chat_clocks = RecentChatClocks()
         self.__saved_chats: dict[int, types.ChatShortcut] = {}
         self.runner: Runner | None = None
         """Объект Runner'а."""
@@ -944,7 +946,8 @@ class Account:
             message_obj = types.Message(int(mes["id"]), message_text, chat_id, chat_name, interlocutor_id,
                                         self.username, self.id,
                                         mes["html"], image_link, image_name, tag=tag)
-            message_obj.sent_at = _message_time(mes, parser)
+            message_obj.sent_at = _message_time(mes, parser) if str(mes.get("author")) == str(self.id) else None
+            self.chat_clocks.remember(chat_id, message_obj.id, message_obj.sent_at)
             message_obj.image_urls = image_urls
             message_obj.has_image = has_image
         if self.runner and is_private_chat and isinstance(chat_id, int):
@@ -1688,6 +1691,8 @@ class Account:
             last_msg_text = strip_invisible_suffix(last_msg_text)
 
             chat_obj = types.ChatShortcut(chat_id, chat_with, last_msg_text, node_msg_id, user_msg_id, unread, str(msg))
+            chat_obj.last_message_time = bookmark_clock(msg)
+            self.chat_clocks.remember(chat_id, node_msg_id, chat_obj.last_message_time)
             if not is_image:
                 chat_obj.last_by_bot = by_bot
                 chat_obj.last_by_vertex = by_vertex
@@ -2227,6 +2232,7 @@ class Account:
                                         determine_msg_type=False,
                                         tag=tag)
             message_obj.sent_at = _message_time(i, parser)
+            self.chat_clocks.remember(chat_id, message_id, message_obj.sent_at)
             message_obj.image_urls = image_urls
             message_obj.has_image = has_image
             message_obj.by_bot = by_bot

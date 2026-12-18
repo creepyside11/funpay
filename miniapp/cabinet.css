@@ -8,7 +8,7 @@ body{background:radial-gradient(ellipse at 82% 0,#15233a 0,transparent 55vh),var
 .workspace{max-width:1340px}
 .sidebar{background:#0d1624}
 .navigation a[aria-current="page"]{color:#d8eaff;background:#23446d;border-color:#416b9a}
-.hero{position:relative;isolation:isolate;overflow:hidden;border:1px solid #375174;border-radius:20px;min-height:220px;background:#102036 url("/miniapp/cabinet-hero.webp") 59% 52% / cover no-repeat}
+.hero{position:relative;isolation:isolate;overflow:hidden;border:1px solid #375174;border-radius:20px;min-height:220px;background:#102036 url("/miniapp/cabinet-overview-bg.webp") 75% 53% / cover no-repeat}
 .hero::before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#0d1a2e 0%,#101e31f2 26%,#1220369e 53%,#12203600 83%),linear-gradient(0deg,#0b152a78,transparent 54%);pointer-events:none}
 .hero .hero-content{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:11px;min-height:220px;padding:24px clamp(18px,4.2vw,45px);max-width:65%}
 .hero h1{font-size:clamp(34px,6.3vw,60px);font-weight:770;line-height:1;letter-spacing:-.055em}
@@ -229,7 +229,21 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
 
 /* Inbox and conversation: independent of the dashboard and plugin panels. */
 #chats { --inbox-ink:#f2f4ff; --inbox-muted:#aab8cf; --inbox-stroke:#36445e; }
-#chats .page-head { align-items:center; }
+#chats .page-head {
+  align-items:center;
+  min-height:104px;
+  padding:15px clamp(14px, 3vw, 29px);
+  border:1px solid #364c6a;
+  border-radius:17px;
+  background:
+    linear-gradient(90deg, #121d30 1%, #141e31f2 26%, #141e3180 61%, #141e3113 100%),
+    url("/miniapp/cabinet-chats-bg.webp") right center / min(83%,760px) auto no-repeat,
+    #0d1428;
+}
+#chats .page-head > div { min-width:0; }
+@media (max-width:520px) {
+  #chats .page-head { min-height:88px; padding-block:12px; }
+}
 #chats .page-head h1 { margin-bottom:5px; }
 #chats .page-head p { color:var(--inbox-muted); }
 #chats .inbox-panel { padding:clamp(12px,2.4vw,20px); border-color:var(--inbox-stroke); background:#111c2c; }
@@ -306,3 +320,6 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
   #thread>.panel-head { min-height:62px; padding-top:max(8px,env(safe-area-inset-top)); }
   #chat-list .chat-row { padding-inline:8px; }
 }
+
+#chat-list .chat-row-heading { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:7px; }
+#chat-list .chat-preview-time { white-space:nowrap; color:#b9c9e2; font-size:11px; font-variant-numeric:tabular-nums; }

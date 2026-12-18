@@ -44,3 +44,23 @@
 #thread-name .chat-profile-link{display:flex;align-items:center;gap:9px;min-width:0;padding:0;background:transparent;color:inherit;font:inherit;text-align:left;border:0;cursor:pointer}
 .chat-profile-link>span:nth-child(2){min-width:0;overflow-wrap:anywhere}
 .chat-profile-link>.icon{flex-shrink:0;width:16px;height:16px;color:#ac95ff}
+
+/* This primary control deliberately does not inherit translucent card buttons. */
+.bot-profile .profile-launch{
+  appearance:none;display:grid;grid-template-columns:24px minmax(0,1fr) 20px;align-items:center;
+  gap:12px;width:100%;min-height:60px;margin-top:15px;padding:10px 13px;
+  border:1px solid #9ed5ff;border-radius:13px;
+  background:#91caff;color:#0a1c34;
+  font:inherit;text-align:left;white-space:normal;
+}
+.profile-launch > span{display:grid;gap:3px;min-width:0}
+.profile-launch strong,.profile-launch small{overflow-wrap:anywhere;line-height:1.3}
+.profile-launch strong{font-size:15px;font-weight:780}
+.profile-launch small{font-size:12px;font-weight:620;color:#153657}
+.profile-launch .icon{width:20px;height:20px}
+.bot-profile .profile-launch:not(:disabled):hover{background:#b4dfff}
+.bot-profile .profile-launch:not(:disabled):active{background:#78b9fa}
+.bot-profile .profile-launch:disabled{opacity:1;cursor:default;background:#23374c;color:#edf6ff;border-color:#516e8b}
+.profile-launch:disabled small{color:#c3d6e8}
+.profile-launch:disabled .profile-launch-arrow{visibility:hidden}
+.bot-profile .profile-launch:focus-visible{outline:2px solid #d5ecff;outline-offset:3px}

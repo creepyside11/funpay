@@ -27,6 +27,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 
+from FunPayAPI.common import chat_times
 import funpay_chat_notifications as chat_outbox
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -863,6 +864,7 @@ class Database:
         from miniapp_quick_replies import DB_SCHEMA as quick_reply_schema
         await self.execute(quick_reply_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
+        await self.execute(chat_times.DB_SCHEMA)
         await self.migrate_legacy_marketplace_accounts()
         await self.seed_official_plugins()
         await self.seed_official_playerok_plugins()
@@ -4502,6 +4504,13 @@ class RuntimeManager:
             await self.plugins.dispatch_event(runtime.telegram_id, event)
         if isinstance(event, events.NewMessageEvent):
             message = event.message
+            if stamp := chat_times.message_clock(getattr(message, "sent_at", None)):
+                try:
+                    await asyncio.wait_for(chat_times.save_clocks(self.db, runtime.account_key, [
+                        (message.chat_id, message.id, stamp),
+                    ]), timeout=1)
+                except Exception as exc:
+                    logger.debug("FunPay chat clock persistence unavailable (%s)", type(exc).__name__)
             review_types = {
                 types.MessageTypes.NEW_FEEDBACK,
                 types.MessageTypes.FEEDBACK_CHANGED,

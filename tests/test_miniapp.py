@@ -822,3 +822,69 @@ def test_profile_api_scopes_buyer_to_chat_and_own_profile_to_owner(monkeypatch):
         me = json.loads((await post(profile="999")).text)["profile"]
         assert me["id"] == "8"
     asyncio.run(run())
+
+
+def test_inbox_clocks_use_matching_bookmark_persisted_and_batched_history():
+    from FunPayAPI.common.chat_times import SELECT_CLOCKS, SAVE_CLOCKS, RecentChatClocks
+
+    async def run():
+        dash, rt = dashboard()
+        account = rt.account
+        account.chat_clocks = RecentChatClocks()
+        chats = account.get_chats()
+        for cid in range(92, 97):
+            chats[cid] = NS(id=cid, name=str(cid), last_message_text="hello", unread=cid == 96, node_msg_id=cid*10)
+        chats[92].last_message_time = "09:17"
+        account.chat_clocks.remember(93, 930, "вчера, 8:09")
+        account.chat_clocks.remember(94, 939, "23:59")
+        dash.db.fetch.return_value = [{"chat_id": 91, "message_id": 7, "clock": "12:45"},
+                                      {"chat_id": 94, "message_id": 939, "clock": "15:31"}]
+        account.get_chats_histories.return_value = {
+            94: [NS(chat_id=94, id=940, author_id=8, sent_at="2026-07-01T10:29:00Z")],
+            95: [NS(chat_id=95, id=949, author_id=2, sent_at="12:02")],
+        }
+        rows = (await dash.perform(13, rt, "chats", {}))["chats"]
+        assert {chat["id"]: chat["time"] for chat in rows} == {
+            "91": "12:45", "92": "09:17", "93": "08:09", "94": "13:29", "95": None, "96": None,
+        }
+        account.get_chats_histories.assert_called_once_with({95:"95", 94:"94"})
+        dash.db.fetch.assert_awaited_once_with(SELECT_CLOCKS, 9, [96, 95, 94, 91])
+        dash.db.execute.assert_awaited_once_with(SAVE_CLOCKS, 9, [94], [940], ["13:29"])
+        account.get_chat_history.assert_not_called()
+        await dash.perform(13, rt, "chats", {})
+        assert account.get_chats_histories.call_count == 1
+    asyncio.run(run())
+
+
+def test_chat_times_ignore_plain_dates_and_cache_no_older_than_latest():
+    from bs4 import BeautifulSoup
+    from FunPayAPI.common.chat_times import RecentChatClocks, bookmark_clock, message_clock
+    assert message_clock("2026-07-01") is None
+    assert message_clock("вчера, 9:17") == "09:17"
+    assert bookmark_clock(BeautifulSoup('<a data-last-message-time="2026-07-01T04:30:45Z"></a>', "lxml").a) == "07:30"
+    assert bookmark_clock(BeautifulSoup('<a><div class="contact-item-message"><time datetime="13:31">13:31</time></div></a>', "lxml").a) is None
+    clocks = RecentChatClocks()
+    clocks.remember(91, 30, "00:35")
+    clocks.remember(91, 29, "22:01")
+    assert clocks.get(91, 29) is None
+    assert clocks.get(91, 30) == "00:35"
+    assert clocks.get(92, 30) is None
+
+
+def test_inbox_clock_display_not_limited_to_backfill_window():
+    from FunPayAPI.common.chat_times import RecentChatClocks
+
+    async def run():
+        dash, rt = dashboard()
+        account = rt.account
+        account.chat_clocks = RecentChatClocks()
+        chats = account.get_chats()
+        for cid in range(1000, 1052):
+            chats[cid] = NS(id=cid, name=str(cid), last_message_text="hello", unread=False, node_msg_id=cid*10)
+        account.chat_clocks.remember(91, 7, "04:16")
+        account.get_chats_histories.return_value = {}
+        rows = (await dash.perform(13, rt, "chats", {}))["chats"]
+        assert rows[-1]["time"] == "04:16"
+        batch = account.get_chats_histories.call_args.args[0]
+        assert len(batch) == 6 and list(batch) == list(range(1051, 1045, -1))
+    asyncio.run(run())

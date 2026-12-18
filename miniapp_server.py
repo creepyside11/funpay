@@ -22,6 +22,7 @@ from aiohttp import web
 from bs4 import BeautifulSoup
 import requests
 from FunPayAPI.common.enums import OrderStatuses
+from FunPayAPI.common import chat_times
 from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_chat_image, text_chat_image
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
@@ -184,18 +185,7 @@ def positive_id(raw: Any) -> int:
     raise ControlError("Неверный номер.")
 
 
-def message_time(raw):
-    value = str(raw or "").strip()
-    if re.fullmatch(r"\d{10}|\d{13}", value):
-        stamp = int(value) / (1000 if len(value) == 13 else 1)
-        return datetime.fromtimestamp(stamp, MOSCOW).strftime("%H:%M")
-    try:
-        date = datetime.fromisoformat(value)
-        return (date.astimezone(MOSCOW) if date.tzinfo else date).strftime("%H:%M")
-    except ValueError:
-        match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)", value)
-        return match[0].zfill(5) if match else None
-
+message_time = chat_times.message_clock
 
 def public_profile_avatar(peer):
     """Fetch only the public peer profile, without account cookies or redirects."""
@@ -360,6 +350,8 @@ class Dashboard:
         self.avatar_cache = OrderedDict()
         self.avatar_requests = deque()
         self.avatar_inflight = 0
+        self.inbox_clock_attempts = OrderedDict()
+        self.inbox_clock_tasks = {}
         self.profile_inflight = 0
         self.profile_cache = OrderedDict()
         self.profile_peers = OrderedDict()
@@ -666,6 +658,76 @@ class Dashboard:
             if len(self.profile_peers) > 256:
                 self.profile_peers.popitem(last=False)
 
+    async def record_chat_clocks(self, runtime, entries):
+        try:
+            await asyncio.wait_for(chat_times.save_clocks(self.db, runtime.account_key, entries), timeout=1)
+        except Exception as exc:
+            logger.info("Mini App chat clock persistence unavailable (%s)", type(exc).__name__)
+
+    async def backfill_inbox_clocks(self, runtime, chats):
+        try:
+            histories = await asyncio.to_thread(runtime.account.get_chats_histories, {
+                chat.id: chat.name for chat in chats
+            })
+            if not isinstance(histories, dict):
+                return {}
+            result = {}
+            rows = []
+            for chat in chats:
+                for message in histories.get(chat.id, ()):
+                    if message.id == chat.node_msg_id and chat_times.numeric_id(message.chat_id) == chat.id:
+                        if clock := message_time(getattr(message, "sent_at", None)):
+                            result[chat.id] = clock
+                            rows.append((chat.id, message.id, clock))
+                        break
+            if rows:
+                await self.record_chat_clocks(runtime, rows)
+            return result
+        except Exception as exc:
+            logger.info("Mini App inbox clock backfill unavailable (%s)", type(exc).__name__)
+            return {}
+
+    async def inbox_clocks(self, runtime, chats):
+        known = {}
+        cache = getattr(runtime.account, "chat_clocks", None)
+        for chat in chats:
+            clock = getattr(chat, "last_message_time", None)
+            if clock is None and cache is not None:
+                clock = cache.get(chat.id, chat.node_msg_id)
+            if isinstance(clock, str) and chat_times.CLOCK.fullmatch(clock):
+                known[chat.id] = clock
+        missing = {chat.id: chat for chat in chats if chat.id not in known}
+        if missing:
+            try:
+                stored = await asyncio.wait_for(self.db.fetch(
+                    chat_times.SELECT_CLOCKS, runtime.account_key, list(missing)
+                ), timeout=1)
+                for row in stored:
+                    if row["chat_id"] in missing and missing[row["chat_id"]].node_msg_id == row["message_id"]:
+                        known[row["chat_id"]] = row["clock"]
+                        del missing[row["chat_id"]]
+            except Exception as exc:
+                logger.info("Mini App inbox persisted clocks unavailable (%s)", type(exc).__name__)
+        key = (runtime.telegram_id, runtime.account_key, runtime.account.id)
+        now = time.monotonic()
+        # Do not request private history for unread chats just to show a clock.
+        # Opening a runner node may affect the upstream read marker.
+        candidates = [chat for chat in chats[:50] if chat.id in missing and not chat.unread and chat.node_msg_id > 0
+                      and self.inbox_clock_attempts.get((key, chat.id, chat.node_msg_id), 0) <= now][:6]
+        if candidates and key not in self.inbox_clock_tasks and len(self.inbox_clock_tasks) < 3:
+            for chat in candidates:
+                self.inbox_clock_attempts[(key, chat.id, chat.node_msg_id)] = now + 300
+            while len(self.inbox_clock_attempts) > 2048:
+                self.inbox_clock_attempts.popitem(last=False)
+            task = asyncio.create_task(self.backfill_inbox_clocks(runtime, candidates))
+            self.inbox_clock_tasks[key] = task
+            task.add_done_callback(lambda done: self.inbox_clock_tasks.pop(key, None))
+            try:
+                known.update(await asyncio.wait_for(asyncio.shield(task), timeout=2))
+            except TimeoutError:
+                pass  # The Account cache and database will be available on the next refresh.
+        return known
+
     async def perform(self, uid, runtime, action, body, *, show_deals=True):
         if action == "profile":
             return await self.public_profile(runtime, body)
@@ -735,12 +797,15 @@ class Dashboard:
                 return await asyncio.to_thread(confirmation_details, account, order)
             raise ControlError("Неизвестная операция.")
         if action == "chats":
-            chats = await asyncio.to_thread(account.get_chats, True)
+            current = await asyncio.to_thread(account.get_chats, True)
+            chats = sorted(current.copy().values(), key=lambda c: c.node_msg_id, reverse=True)
+            clocks = await self.inbox_clocks(runtime, chats)
             return {"chats": [
                 {"id": str(chat.id), "name": chat.name or str(chat.id),
                  "text": chat.last_message_text or "Изображение", "unread": chat.unread,
-                 "avatar": self.chat_avatar(runtime, chat)}
-                for chat in sorted(chats.copy().values(), key=lambda c: c.node_msg_id, reverse=True)
+                 "avatar": self.chat_avatar(runtime, chat), "time": clocks.get(chat.id),
+                 "last_message_id": str(chat.node_msg_id)}
+                for chat in chats
             ]}
         if action in ("history", "send", "image"):
             chat_id = positive_id(body.get("chat"))
@@ -776,6 +841,10 @@ class Dashboard:
             if action == "image":
                 result["has_image"] = True
             result["time"] = result["time"] or datetime.now(MOSCOW).strftime("%H:%M")
+            clock = message_time(getattr(sent, "sent_at", None))
+            result["inbox_time"] = clock
+            if clock:
+                await self.record_chat_clocks(runtime, [(chat_id, sent.id, clock)])
             return {"sent": result}
         raise ControlError("Неизвестная операция.")
 
@@ -863,7 +932,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp"}:
+        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 

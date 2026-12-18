@@ -264,42 +264,90 @@
     return button;
   }
 
+  let activityDay = null;
+  const activityCompactDate = new Intl.DateTimeFormat("ru-RU", {timeZone: moscow, day:"2-digit", month:"2-digit"});
+  const activityLongDate = new Intl.DateTimeFormat("ru-RU", {timeZone: moscow, weekday:"long", day:"numeric", month:"long"});
+
   function drawActivity() {
-    const chart = byId("chart");
+    const chart = byId("chart"), detail = byId("activity-detail"), note = byId("activity-note");
     const orders = data.orders;
-    if (!Array.isArray(orders) || !data.account) {
-      chart.replaceChildren(element("p", "chart-placeholder", data.state === "loading" ? "Загрузка…" : "Данные недоступны"));
+    const unavailable = !Array.isArray(orders) || !data.account;
+    const baseNote = "По дате оформления заказа. Возвраты включены, неоплаченные заказы не учитываются.";
+    if (unavailable) {
+      const status = dataMessage(orders, "Нет данных о заказах.");
+      chart.replaceChildren(element("p", "chart-placeholder", status));
       byId("activity-count").textContent = "—";
+      byId("activity-today").textContent = "—";
+      byId("activity-caption").textContent = "Семь календарных дней · МСК";
+      detail.hidden = true;
+      note.textContent = baseNote;
+      activityDay = null;
       return;
     }
     const now = Date.now();
     const days = Array.from({ length: 7 }, (_, index) => {
       const date = new Date(now - (6 - index) * 86400000);
-      return { label: dateLabel(date), key: dayKey.format(date), count: 0 };
+      return {date, label:activityCompactDate.format(date), key:dayKey.format(date), count:0};
     });
-    let partial = Boolean(data.has_more_orders);
+    let missingDate = false, beforeWindow = false;
+    const byDay = new Map(days.map(day => [day.key, day]));
+    const included = new Set(["paid", "closed", "refunded", "partially_refunded"]);
     for (const order of orders) {
-      const date = new Date(order.date);
-      if (!Number.isFinite(date.getTime())) continue;
-      const key = dayKey.format(date);
-      if (key < days[0].key) partial = false;
-      const day = days.find((item) => item.key === key);
-      if (day && order.status !== "unpaid") day.count++;
+      const timestamp = Date.parse(order.date);
+      if (!Number.isFinite(timestamp)) {
+        missingDate ||= order.status !== "unpaid";
+        continue;
+      }
+      const key = dayKey.format(timestamp);
+      if (key < days[0].key) beforeWindow = true;
+      const day = byDay.get(key);
+      if (day && included.has(order.status)) day.count++;
     }
-    const max = Math.max(1, ...days.map((day) => day.count));
-    const total = days.reduce((sum, day) => sum + day.count, 0);
-    byId("activity-count").textContent = formatNumber.format(total);
-    byId("activity-caption").textContent = partial || data.orders_skipped ? "7 дней · по загруженным заказам" : "Заказы за 7 дней";
-    chart.replaceChildren(...days.map((day) => {
-      const column = element("div", "chart-day");
-      column.setAttribute("role", "img");
-      column.setAttribute("aria-label", day.label + " — заказов: " + day.count);
-      column.title = day.label + " · " + day.count;
+    const partial = Boolean(data.orders_skipped || missingDate || (data.has_more_orders && !beforeWindow));
+    const total = days.reduce((sum, day) => sum + day.count, 0), today = days.at(-1);
+    const countValue = count => partial ? (count ? "≥" + formatNumber.format(count) : "—") : formatNumber.format(count);
+    byId("activity-count").textContent = countValue(total);
+    byId("activity-today").textContent = countValue(today.count);
+    byId("activity-caption").textContent = days[0].label + " – " + today.label + " · МСК";
+    note.textContent = baseNote + (partial ? " Загружены не все заказы: ≥ — минимум, «—» — точного числа нет." : "");
+    const max = Math.max(...days.map(day => day.count));
+    const step = Math.max(1, Math.ceil(max / 3));
+    const top = 3 * step;
+    const axisLabel = element("span", "chart-y-title", "Заказов");
+    const axis = element("div", "chart-scale");
+    axis.setAttribute("aria-hidden", "true");
+    for (const tick of [top, step * 2, step, 0]) axis.append(element("span", "", formatNumber.format(tick)));
+    const columns = element("div", "chart-columns");
+    columns.setAttribute("role", "group");
+    columns.setAttribute("aria-label", "Выбрать день");
+    const markers = new Map();
+    function pick(day) {
+      activityDay = day.key;
+      for (const [key, marker] of markers) marker.setAttribute("aria-pressed", String(key === day.key));
+      const date = day === today ? "Сегодня, " + day.label : activityLongDate.format(day.date);
+      detail.textContent = date + " · " + (partial && !day.count ? "точных данных нет"
+        : (partial ? "найдено заказов: не менее " : "заказов: ") + formatNumber.format(day.count));
+      detail.hidden = false;
+    }
+    for (const day of days) {
+      const column = element("button", "chart-day" + (day === today ? " chart-today" : ""));
+      column.type = "button";
+      const label = (day === today ? "Сегодня, " : "") + activityLongDate.format(day.date);
+      column.setAttribute("aria-label", label + " · " + (partial && !day.count ? "точного числа заказов нет"
+        : (partial ? "заказов не менее " : "заказов: ") + formatNumber.format(day.count)));
+      const plot = element("span", "chart-plot");
       const bar = element("span", "chart-bar");
-      bar.style.setProperty("--bar-height", (day.count / max) * 100 + "%");
-      column.append(bar, element("span", "", day.label.replace(/[.]/g, "")));
-      return column;
-    }));
+      bar.style.setProperty("--bar-height", (day.count / top) * 100 + "%");
+      bar.hidden = !day.count;
+      plot.append(bar);
+      column.append(element("span", "chart-number", countValue(day.count)), plot,
+                    element("span", "chart-date", day.label));
+      column.addEventListener("click", () => pick(day));
+      markers.set(day.key, column);
+      columns.append(column);
+    }
+    chart.replaceChildren(axisLabel, axis, columns, element("span", "chart-x-title", "День (МСК)"));
+    pick(byDay.get(activityDay) || today);
   }
 
   function dataMessage(items, empty) {
@@ -1066,9 +1114,18 @@
     list.replaceChildren(...filtered.map(chat => {
       const row = button("", () => openChat(chat), "order-row chat-row" + (chat.unread ? " unread" : ""));
       row.dataset.chatId = chat.id;
-      if (chat.unread) row.setAttribute("aria-label", chat.name + " · непрочитанное сообщение");
+      const clock = typeof chat.time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(chat.time) ? chat.time : "";
+      if (chat.unread) row.setAttribute("aria-label", [chat.name, "непрочитанное сообщение", clock && clock + " МСК"].filter(Boolean).join(" · "));
       const summary = element("span", "chat-summary");
-      summary.append(element("strong", "row-title", chat.name), element("span", "row-meta", chat.text));
+      const heading = element("span", "chat-row-heading");
+      heading.append(element("strong", "row-title", chat.name));
+      if (clock) {
+        const time = element("time", "chat-preview-time", clock);
+        time.dateTime = clock;
+        time.title = "Время последнего сообщения · МСК";
+        heading.append(time);
+      }
+      summary.append(heading, element("span", "row-meta", chat.text));
       const indicator = chat.unread ? element("span", "chat-unread-dot") : icon("arrow");
       if (!chat.unread) indicator.classList.add("chat-chevron");
       indicator.setAttribute("aria-hidden", "true");
@@ -1436,8 +1493,14 @@
       c.sendFailed = false;
       errorAt("chat-error");
       c.messages.set(sent.id,sent);
-      c.chat.text = photo ? "Изображение" : text;
-      c.chat.unread = false;
+      const row = chats.find(chat => chat.id === c.chat.id) || c.chat;
+      if (!row.last_message_id || !sent.id || BigInt(sent.id) >= BigInt(row.last_message_id)) {
+        const preview = {text:photo ? "Изображение" : text, unread:false,
+          time:demo ? sent.time : sent.inbox_time ?? null};
+        if (/^[1-9]\d*$/.test(sent.id)) preview.last_message_id = sent.id;
+        Object.assign(c.chat, preview);
+        if (row !== c.chat) Object.assign(row, preview);
+      }
       drawChats();
       displayMessages(c,true);
     } catch(e) {
@@ -1488,7 +1551,7 @@
               review:{rating:5,comment:"Быстро ответили, заказ получил. Спасибо!",reply:"Спасибо за отзыв! Рады помочь."}}});
         }
         demoMessages.set(String(i), messages);
-        return {id:String(i),name,text,unread:i%2===0};
+        return {id:String(i),name,text,unread:i%2===0,time:i === 0 ? "14:18" : "14:05"};
       });
       plugins = ["AI Assistant","AutoSmm","Status Plugin","AutoLotsPlugin"].map((name,i) => ({
         uuid:String(i),name,settings:true,installed:i<3,enabled:i<2,version:["1.0.1","1.3.0","1.0.0","1.0.0"][i],
@@ -1613,10 +1676,20 @@
     byId("metric-lots").textContent = account && Array.isArray(data.lots) ? formatNumber.format(data.lots.length) : "—";
     byId("profile-name").textContent = account?.name || "FunPay";
     byId("profile-status").textContent = statuses[data.state];
-    const profileLink = publicLink("profile", account?.id);
-    byId("open-own-profile").hidden = guest || !account || !(demo || data.state === "connected");
-    byId("profile-link").hidden = !profileLink;
-    if (profileLink) byId("profile-link").href = profileLink;
+    const profileLink = guest ? "" : publicLink("profile", account?.id);
+    const profileLaunch = byId("open-own-profile");
+    const profileReady = Boolean(!guest && account && (demo || data.state === "connected"));
+    profileLaunch.hidden = guest;
+    profileLaunch.disabled = !profileReady;
+    byId("own-profile-caption").textContent = profileReady ? "Отзывы, рейтинг и предложения"
+      : data.state === "loading" ? "Проверяем подключение…"
+      : data.state === "unlinked" ? "Сначала привяжите FunPay в боте"
+      : data.state === "disconnected" ? "Восстановите подключение в боте"
+      : "Откройте кабинет через Telegram-бота";
+    const websiteProfile = byId("profile-link");
+    websiteProfile.hidden = !profileLink;
+    if (profileLink) websiteProfile.href = profileLink;
+    else websiteProfile.removeAttribute("href");
     byId("return-to-bot").hidden = !telegram?.initData || demo;
 
     const select = byId("accounts");
