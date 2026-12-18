@@ -23,7 +23,8 @@ from bs4 import BeautifulSoup
 import requests
 from FunPayAPI.common.enums import OrderStatuses
 from FunPayAPI.common import chat_times
-from FunPayAPI.common.chat_media import extract_avatar, is_default_avatar, safe_chat_image, text_chat_image
+from FunPayAPI.common.chat_media import (AVATAR_IMAGE_SOURCE, CHAT_IMAGE_SOURCE, extract_avatar,
+                                         is_default_avatar, safe_chat_image, text_chat_image)
 from miniapp_controls import Controls, ControlError
 import miniapp_sharing as sharing
 import miniapp_quick_replies as quick_replies
@@ -914,7 +915,7 @@ async def start_dashboard(
             "Content-Security-Policy": (
                 "default-src 'self'; script-src 'self' https://telegram.org; "
                 "img-src 'self' data: https://funpay.com https://*.funpay.com https://funpaycdn.com "
-                "https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru https://sfunpay.com/s/avatar/; "
+                f"https://*.funpaycdn.com https://funpay.ru https://*.funpay.ru {AVATAR_IMAGE_SOURCE} {CHAT_IMAGE_SOURCE}; "
                 "base-uri 'none'; object-src 'none'; "
                 "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me"
             ),

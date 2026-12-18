@@ -8,10 +8,18 @@ _MEDIA_MARKERS = (
     ".chat-attachment-image, .chat-msg-attachment img, .chat-msg-body picture"
 )
 _URL_ATTRS = ("data-full-src", "data-original", "data-src", "data-lazy-src", "data-url", "href", "src")
+_STATIC_HOST = "sfunpay.com"
+_CHAT_PATH = "/s/chat/"
+_AVATAR_PATH = "/s/avatar/"
+CHAT_IMAGE_SOURCE = f"https://{_STATIC_HOST}{_CHAT_PATH}"
+AVATAR_IMAGE_SOURCE = f"https://{_STATIC_HOST}{_AVATAR_PATH}"
+_MEDIA_FILE = r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.](?:png|jpe?g|gif|webp|avif)"
+_CHAT_ATTACHMENT = re.compile(_CHAT_PATH + _MEDIA_FILE, re.I)
+_CUSTOM_AVATAR = re.compile(_AVATAR_PATH + _MEDIA_FILE, re.I)
 _IMAGE_URL = r"https://\S+\.(?:png|jpe?g|gif|webp|avif)(?:[?#]\S*)?"
 
 
-def safe_chat_image(raw):
+def _safe_media_url(raw, static_path):
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
@@ -22,12 +30,18 @@ def safe_chat_image(raw):
         loc = urlsplit(url)
         name = loc.hostname or ""
         if (loc.scheme != "https" or loc.username is not None or loc.password is not None
-                or loc.port not in (None, 443) or not loc.path.strip("/")
-                or not any(name == d or name.endswith("." + d) for d in _MEDIA_DOMAINS)):
+                or loc.port not in (None, 443) or not loc.path.strip("/")):
             return None
-        return url
+        if name == _STATIC_HOST:
+            # The chat and avatar paths are separate on FunPay's media CDN.
+            return url if static_path.fullmatch(loc.path) else None
+        return url if any(name == d or name.endswith("." + d) for d in _MEDIA_DOMAINS) else None
     except ValueError:
         return None
+
+
+def safe_chat_image(raw):
+    return _safe_media_url(raw, _CHAT_ATTACHMENT)
 
 
 def text_chat_image(text):
@@ -65,26 +79,8 @@ _AVATAR_SELECTOR = ".avatar-photo, .media-user-avatar, .contact-item-avatar, .ch
 _BACKGROUND_URL = re.compile(r"""url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"]+))\s*\)""", re.I)
 
 
-_CUSTOM_AVATAR = re.compile(r"/s/avatar/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.](?:png|jpe?g|gif|webp|avif)", re.I)
-
-
 def safe_avatar(raw):
-    if url := safe_chat_image(raw):
-        return url
-    # Public custom avatars are served on this separate FunPay asset host.
-    if not isinstance(raw, str):
-        return None
-    raw = raw.strip()
-    if any(c.isspace() or ord(c) < 32 or c == "\\" for c in raw):
-        return None
-    try:
-        parts = urlsplit("https:" + raw if raw.startswith("//") else raw)
-        if (parts.scheme == "https" and parts.netloc.lower() == "sfunpay.com"
-                and _CUSTOM_AVATAR.fullmatch(parts.path)):
-            return parts.geturl()
-    except ValueError:
-        pass
-    return None
+    return _safe_media_url(raw, _CUSTOM_AVATAR)
 
 
 def is_default_avatar(url):
