@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import re
 import secrets
 import time
@@ -72,6 +73,8 @@ class Flow:
     selected_plugin: Any = None
     draft: dict = field(default_factory=dict)
     buttons: list[str] = field(default_factory=list)
+    origins: dict[int, tuple[int, str]] = field(default_factory=dict)
+    next_message: int = 2
     token: str = ""
     prompt: bool = False
     expires: float = 0
@@ -79,6 +82,9 @@ class Flow:
     delivery_lots: list[Any] | None = None
     telegram_url: str | None = None
     telethon_url: str | None = None
+    resume_view: dict | None = None
+    private_prompt: bool = False
+    had_private_input: bool = False
 
 
 def prompt_kind(flow: Flow, blocks: list[dict[str, Any]]) -> str | None:
@@ -111,6 +117,33 @@ class PanelBot(Bot):
         self.delegated_runtime = flow.runtime if flow.delegation else None
         self.blocks = []
         self.alerts = []
+        self.virtual = {}
+        self.origin = (1, "")
+
+    def retire(self, block):
+        # A hide/delete/keyboard replacement invalidates the old indices, just
+        # as Telegram no longer offers the previous inline keyboard.
+        for row in block["rows"]:
+            for item in row:
+                i = item.get("id")
+                if type(i) is int and 0 <= i < len(self.flow.buttons):
+                    self.flow.buttons[i] = ""
+
+    def keep_origins(self):
+        # Only known nonsecret bot output, never the incoming typed message.
+        # Several buttons can refer to the same immutable text without copies.
+        left = 32768
+        result = {}
+        for mid, block in self.virtual.items():
+            if left <= 0:
+                break
+            text = block["text"][:min(4096, left)]
+            left -= len(text)
+            for row in block["rows"]:
+                for item in row:
+                    if type(item.get("id")) is int:
+                        result[item["id"]] = (mid, text)
+        return result
 
     async def __call__(self, method, request_timeout=None):
         name = method.__api_method__
@@ -118,12 +151,26 @@ class PanelBot(Bot):
             if method.text:
                 self.alerts.append(plain(method.text))
             return True
-        if name in {"deleteMessage", "deleteMessages"}:
-            return True
-        if name not in {"sendMessage", "editMessageText", "editMessageReplyMarkup"}:
+        if name not in {"sendMessage", "editMessageText", "editMessageReplyMarkup", "deleteMessage", "deleteMessages"}:
             raise ControlError("Откройте это действие в Telegram.")
         if int(method.chat_id) != self.uid:
             raise ControlError("Чат недоступен.")
+        if name in {"deleteMessage", "deleteMessages"}:
+            ids = [method.message_id] if name == "deleteMessage" else method.message_ids
+            for mid in ids:
+                block = self.virtual.pop(mid, None)
+                if block is not None:
+                    self.retire(block)
+                    self.blocks[:] = [b for b in self.blocks if b is not block]
+            return True
+        if name == "sendMessage":
+            mid = self.flow.next_message
+            self.flow.next_message += 1
+        else:
+            mid = method.message_id
+        prior = self.virtual.get(mid)
+        if prior is not None:
+            self.retire(prior)
         rows = []
         markup = method.reply_markup
         for line in (markup.inline_keyboard if markup else []):
@@ -155,20 +202,24 @@ class PanelBot(Bot):
             if row:
                 rows.append(row)
         text = plain(getattr(method, "text", "") or "")
-        if name == "editMessageText" and self.blocks:
-            self.blocks.pop()
-        self.blocks.append({"text": text, "rows": rows})
-        return self.message(text)
+        if name == "editMessageReplyMarkup":
+            text = prior["text"] if prior is not None else self.origin[1] if self.origin[0] == mid else ""
+        if prior is not None:
+            prior.update(text=text, rows=rows)
+        else:
+            self.virtual[mid] = block = {"text":text, "rows":rows}
+            self.blocks.append(block)
+        return self.message(text, mid)
 
-    def message(self, text: str) -> Message:
+    def message(self, text: str, mid: int = 1) -> Message:
         return Message.model_validate({
-            "message_id": 1, "date": int(time.time()), "text": text,
+            "message_id": mid, "date": int(time.time()), "text": text,
             "chat": {"id": self.uid, "type": "private"},
             "from": {"id": self.uid, "first_name": "Продавец", "is_bot": False},
         }, context={"bot": self})
 
     def callback(self, key: str) -> CallbackQuery:
-        message = self.message("")
+        message = self.message(self.origin[1], self.origin[0])
         return CallbackQuery(
             id="panel", from_user=message.from_user, message=message, data=key,
             chat_instance=str(self.uid)
@@ -179,7 +230,36 @@ class Controls:
     def __init__(self, manager):
         self.manager = manager
         self.router = bot.build_miniapp_router(manager.db, manager, manager.secrets)
-        self.flows: dict[int, Flow] = {}
+        # Each plugin gets one isolated, short-lived wizard per Telegram owner.
+        # Normal bot tools keep a single lane; delegated flows never resume.
+        self.flows: dict[tuple[int, str | None], Flow] = {}
+
+    def invalidate(self, uid, uuid=None):
+        for lane in list(self.flows):
+            if lane[0] == uid and (uuid is None or lane[1] == uuid):
+                del self.flows[lane]
+
+    def keep(self, uid, flow):
+        lane = (uid, flow.selected_plugin.uuid if flow.selected_plugin else None)
+        self.flows.pop(lane, None)
+        # Don't retain a password/stock input while another wizard is in use.
+        for other, saved in list(self.flows.items()):
+            if other[0] == uid and saved.private_prompt:
+                del self.flows[other]
+        if lane[1] is not None:
+            local = [k for k in self.flows if k[0] == uid and k[1] is not None]
+            if len(local) >= 4:
+                del self.flows[local[0]]
+        if len(self.flows) >= 128:
+            del self.flows[next(iter(self.flows))]
+        self.flows[lane] = flow
+
+    def resumable(self, uid, runtime, plugin):
+        flow = self.flows.get((uid, plugin.uuid))
+        if (flow and flow.selected_plugin is plugin and flow.runtime is runtime
+                and flow.delegation is None and flow.expires > time.monotonic()):
+            return flow.resume_view
+        return None
 
     def catalog(self, uid):
         active = self.manager.plugins.runtimes.get(uid)
@@ -188,7 +268,9 @@ class Controls:
             {"uuid": p.uuid, "name": p.name, "version": p.version,
              "description": p.description, "installed": p.uuid in installed,
              "enabled": bool(p.uuid in installed and p.enabled),
-             "settings": bool(p.uuid in installed and p.settings_page)}
+             "settings": bool(p.uuid in installed and p.settings_page),
+             "can_resume": bool(p.uuid in installed and p.enabled
+                                and self.resumable(uid, active.adapter.runtime, p))}
             for p in [*installed.values(), *(spec for spec in bot.READY_PLUGINS
                                               if spec.uuid not in installed)]
         ]
@@ -234,7 +316,7 @@ class Controls:
             await manager.delete(uid, uuid)
         else:
             raise ControlError("Обновите список плагинов.")
-        self.flows.pop(uid, None)
+        self.invalidate(uid, uuid)
         return {"plugins": self.catalog(uid)}
 
     @staticmethod
@@ -245,13 +327,14 @@ class Controls:
 
     async def menu(self, uid, runtime, body, delegation=None):
         now = time.monotonic()
-        for owner in list(self.flows):
-            if self.flows[owner].expires < now:
-                del self.flows[owner]
+        for lane in list(self.flows):
+            if self.flows[lane].expires <= now:
+                del self.flows[lane]
         tool = body.get("tool")
         active = None if delegation else self.manager.plugins.runtimes.get(uid)
         text = None
         key = None
+        origin = (1, "")
         if tool is not None:
             if not isinstance(tool, str):
                 raise ControlError("Неверный раздел.")
@@ -265,6 +348,12 @@ class Controls:
                     raise ControlError("Плагины ещё загружаются для выбранного аккаунта. Обновите список.")
                 if not plugin or not plugin.enabled or not plugin.settings_page:
                     raise ControlError("Сначала включите плагин.")
+                if body.get("resume") is True:
+                    saved = self.resumable(uid, runtime, plugin)
+                    if not saved:
+                        raise ControlError("Срок продолжения истёк. Откройте настройки заново.")
+                    # Read only; never replay an earlier button or submitted text.
+                    return saved
                 links = await self.telegram_links(plugin)
                 flow.telegram_url, flow.telethon_url = links.get("telegram"), links.get("telethon")
                 flow.selected_plugin = plugin
@@ -280,8 +369,9 @@ class Controls:
             else:
                 raise ControlError("Неизвестный раздел.")
         else:
-            flow = self.flows.get(uid)
-            if (not flow or flow.runtime is not runtime or flow.token != body.get("step")
+            token = body.get("step")
+            flow = next((f for (owner, _), f in self.flows.items() if owner == uid and f.token == token), None)
+            if (not flow or flow.runtime is not runtime
                     or flow.delegation != delegation):
                 raise ControlError("Меню устарело. Откройте его заново.")
             selected = flow.selected_plugin
@@ -289,8 +379,9 @@ class Controls:
                              or not selected.enabled):
                 raise ControlError("Плагин изменился.")
             index = body.get("button")
-            if type(index) is int and 0 <= index < len(flow.buttons):
+            if type(index) is int and 0 <= index < len(flow.buttons) and flow.buttons[index]:
                 key = flow.buttons[index]
+                origin = flow.origins.get(index, origin)
             elif flow.prompt and isinstance(body.get("text"), str):
                 state = await flow.context.get_state()
                 limit = 500499 if state == bot.DeliveryRuleState.products.state else 12000
@@ -301,8 +392,15 @@ class Controls:
                 raise ControlError("Выберите действие из меню или заполните поле.")
         if delegation and text is None and not guest_callback(delegation[1], key):
             raise ControlError("Нет права на это действие.")
-        self.flows.pop(uid, None)
+        lane = (uid, flow.selected_plugin.uuid if flow.selected_plugin else None)
+        if tool is None and self.flows.get(lane) is not flow:
+            raise ControlError("Меню устарело. Откройте его заново.")
+        self.flows.pop(lane, None)
+        flow.resume_view = None
+        if text is not None and flow.private_prompt:
+            flow.had_private_input = True
         flow.buttons.clear()
+        flow.origins.clear()
         state = await flow.context.get_state()
         delivery_input = state in (bot.DeliveryRuleState.products.state, bot.DeliveryRuleState.response.state)
         delivery_callback = key == "delivery" or bool(key and key.startswith("delivery_"))
@@ -335,6 +433,7 @@ class Controls:
                          or self.manager.get(uid) is not runtime or not selected.enabled):
             raise ControlError("Аккаунт или плагин изменился. Откройте настройки заново.")
         panel = PanelBot(uid, flow)
+        panel.origin = origin
         try:
             event = panel.message(text) if text is not None else panel.callback(key)
             if flow.plugin:
@@ -355,18 +454,18 @@ class Controls:
             await panel.session.close()
         flow.token = secrets.token_urlsafe(24)
         flow.expires = time.monotonic() + 900
-        if len(self.flows) >= 128:
-            self.flows.pop(next(iter(self.flows)))
-        self.flows[uid] = flow
         input_kind = prompt_kind(flow, panel.blocks)
         state = await flow.context.get_state()
         input_value = None
+        template_kind = None
+        sample_rating = None
         if flow.prompt and state == bot.FunPayLotCreateState.game_search.state:
             input_kind = "lot_search"
         elif not delegation and state == bot.DeliveryRuleState.products.state:
             input_kind = "private-multiline"
         elif not delegation and state == bot.DeliveryRuleState.response.state:
             input_kind = "delivery_template"
+            template_kind = "delivery"
             draft = await flow.context.get_data()
             if draft.get("delivery_rule_id"):
                 rule = await self.manager.db.get_delivery_rule(uid, draft["delivery_rule_id"])
@@ -374,17 +473,42 @@ class Controls:
                     input_value = rule["response"]
         elif not delegation and state == bot.AutoReplyState.review_text.state:
             input_kind = "review_template"
+            template_kind = "review"
             draft = await flow.context.get_data()
             row = await self.manager.db.get_user(uid)
             input_value = row[f"review_reply_{draft['stars']}"] if row else None
+            sample_rating = draft["stars"]
+        elif not delegation and state == bot.AutoReplyState.text.state:
+            template_kind = "autoreply"
+            row = await self.manager.db.get_user(uid)
+            input_value = row["autoreply_text"] if row else None
+        elif (not delegation and state == bot.StatusPluginState.text.state
+              and flow.selected_plugin and flow.selected_plugin.uuid == bot.STATUS_PLUGIN_UUID):
+            template_kind = "status"
+            input_value = await self.manager.db.get_plugin_setting(
+                uid, bot.STATUS_PLUGIN_UUID, "status_text", "🟢 Продавец на связи. Можете оформлять заказ."
+            )
         result = {"blocks": panel.blocks, "alerts": panel.alerts,
                   "step": flow.token, "prompt": flow.prompt, "input_kind": input_kind}
         if input_value is not None:
             result["input_value"] = input_value
+        if template_kind:
+            result["template_kind"] = template_kind
+        if type(sample_rating) is int and 1 <= sample_rating <= 5:
+            result["sample_rating"] = sample_rating
         if flow.selected_plugin and not panel.blocks and not panel.alerts and not flow.prompt:
             result["plugin_no_result"] = True
         if flow.telegram_url:
             result["telegram"] = flow.telegram_url
         if flow.telethon_url:
             result["telethon"] = flow.telethon_url
+        flow.private_prompt = input_kind in {"secret", "private-multiline"}
+        if not flow.private_prompt and not flow.had_private_input:
+            flow.origins = panel.keep_origins()
+        # Save only a confirmed nonsecret input screen, never a click result
+        # that could replay a mutation or a password/stock form.
+        if (flow.selected_plugin and not delegation and flow.prompt and not flow.had_private_input
+                and input_kind in {"text","channel_prefix"} and len(json.dumps(result, ensure_ascii=False)) <= 65536):
+            flow.resume_view = result
+        self.keep(uid, flow)
         return result

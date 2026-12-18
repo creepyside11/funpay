@@ -121,6 +121,7 @@ def _install_dashboard() -> None:
                 bot.logger.exception("Не удалось запустить Mini App FunPay")
                 return
 
+            manager.dashboard_url = url
             try:
                 await manager.bot.set_chat_menu_button(
                     menu_button=MenuButtonWebApp(text="Кабинет", web_app=WebAppInfo(url=url))
@@ -131,6 +132,7 @@ def _install_dashboard() -> None:
 
         @router.shutdown()
         async def close_dashboard() -> None:
+            manager.dashboard_url = None
             if dashboard is not None:
                 await dashboard.cleanup()
 

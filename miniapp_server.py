@@ -30,6 +30,7 @@ import miniapp_sharing as sharing
 import miniapp_quick_replies as quick_replies
 import miniapp_profiles as profiles
 import miniapp_team_orders as team_orders
+import miniapp_plugin_pins as plugin_pins
 
 if TYPE_CHECKING:
     from bot import AccountRuntime, Database, RuntimeManager
@@ -303,7 +304,8 @@ def message_data(message, account_id):
             "text": "" if inline_image == image and image else text,
             "image": image, "image_alternates": images[1:],
             "has_image": bool(images or original or getattr(message, "has_image", False)),
-            "time": message_time(getattr(message, "sent_at", None))}
+            "time": message_time(getattr(message, "sent_at", None)),
+            "day": chat_times.message_day(getattr(message, "sent_at", None))}
 
 
 def edit_lot(account, lot_id, body):
@@ -567,7 +569,11 @@ class Dashboard:
                         result = await self.perform(uid, runtime, action, body,
                                                     show_deals="orders" in permissions)
                 latest = await sharing.grant(self.db, uid, ident)
-                if not latest or (action == "team-orders" and "orders" not in latest["permissions"]):
+                # The read can await marketplace I/O. If the owner changed this
+                # grant meanwhile, don't return data decorated for the old role.
+                if (not latest or latest["owner_id"] != access["owner_id"]
+                        or latest["account_id"] != access["account_id"]
+                        or frozenset(latest["permissions"]) != permissions):
                     return self.revoked()
                 if self.manager.funpay_account_runtimes.get(key) is not runtime:
                     return self.response({"error": "Аккаунт переподключается. Обновите кабинет."}, 503)
@@ -693,6 +699,28 @@ class Dashboard:
         except Exception as exc:
             logger.info("Mini App chat clock persistence unavailable (%s)", type(exc).__name__)
 
+    async def chat_extras(self, runtime, chat, messages, after, show_deals):
+        # Avatar resolution may fetch a public profile without account cookies;
+        # deal enrichment uses the authorized account. They are independent.
+        # Failure in either decoration must not hide a buyer's actual message.
+        async def avatar():
+            try:
+                return await self.resolve_chat_avatar(runtime, chat, messages)
+            except Exception as exc:
+                logger.info("Mini App chat avatar unavailable (%s)", type(exc).__name__)
+                return None
+
+        async def deals():
+            if not show_deals:
+                return {}
+            try:
+                return await asyncio.to_thread(chat_deals, runtime.account, chat.id, messages, after)
+            except Exception as exc:
+                logger.info("Mini App chat amounts unavailable (%s)", type(exc).__name__)
+                return {}
+
+        return await asyncio.gather(avatar(), deals())
+
     async def backfill_inbox_clocks(self, runtime, chats):
         try:
             histories = await asyncio.to_thread(runtime.account.get_chats_histories, {
@@ -766,6 +794,8 @@ class Dashboard:
             try:
                 if body.get("operation") == "list":
                     return await team_orders.list_owned(self.db, uid, runtime.account_key, body)
+                if body.get("operation") == "ledger":
+                    return await team_orders.ledger_owned(self.db, uid, runtime.account_key, body)
                 if body.get("operation") == "set":
                     return await team_orders.set_owned(
                         self.db, uid, runtime, body, lambda: self.manager.get(uid) is runtime
@@ -787,7 +817,7 @@ class Dashboard:
             if not await self.db.get_marketplace_account(uid, "funpay", target):
                 raise ControlError("Аккаунт недоступен.")
             await self.manager.activate_account(uid, "funpay", target)
-            self.controls.flows.pop(uid, None)
+            self.controls.invalidate(uid)
             return {"ok": True}
         if action == "settings":
             name, value = body.get("name"), body.get("value")
@@ -801,10 +831,34 @@ class Dashboard:
                             setattr(current, name, value)
             row = await self.db.get_user(uid)
             return {"settings": {key: bool(row[key]) for key in SETTINGS}}
-        if action == "plugins":
-            return {"plugins": self.controls.catalog(uid)}
-        if action == "plugin":
-            return await self.controls.manage(uid, runtime, body)
+        if action in ("plugins", "plugin"):
+            active = self.manager.plugins.runtimes.get(uid)
+            if runtime.telegram_id != uid or not active or active.adapter.runtime is not runtime:
+                raise ControlError("Плагины ещё не готовы для этого аккаунта. Обновите список.")
+            if action == "plugin" and body.get("action") == "pin":
+                uuid, value = body.get("uuid"), body.get("value")
+                if not isinstance(uuid, str) or uuid not in active.plugins:
+                    raise ControlError("Закреплять можно только установленные плагины.")
+                try:
+                    await plugin_pins.set_pin(self.db, uid, runtime.account_key, uuid, value)
+                except ValueError as exc:
+                    raise ControlError(str(exc)) from exc
+                return {"uuid": uuid, "pinned": value}
+            result = ({"plugins": self.controls.catalog(uid)} if action == "plugins"
+                      else await self.controls.manage(uid, runtime, body))
+            if "plugins" in result:
+                try:
+                    pinned = await plugin_pins.list_pins(self.db, uid, runtime.account_key)
+                except Exception as exc:
+                    # The normal catalog and settings remain usable if shortcuts
+                    # are temporarily unavailable. Do not present a false zero.
+                    logger.info("Mini App plugin shortcuts unavailable (%s)", type(exc).__name__)
+                    result["pins_available"] = False
+                else:
+                    result["pins_available"] = True
+                    for plugin in result["plugins"]:
+                        plugin["pinned"] = plugin["installed"] and plugin["uuid"] in pinned
+            return result
         if action == "menu":
             result = await self.controls.menu(uid, runtime, body)
             if "tool" not in body:
@@ -859,9 +913,8 @@ class Dashboard:
                 messages = await asyncio.to_thread(account.get_chat_history, chat_id, before, chat.name)
                 messages = sorted((m for m in messages if before is None or m.id < before), key=lambda m: m.id)
                 after = positive_id(body["after"]) if body.get("after") else None
-                deals = await asyncio.to_thread(chat_deals, account, chat_id, messages, after) if show_deals else {}
                 self.cache_profile_peer(runtime, chat, known_chat_peer(account, messages))
-                avatar = await self.resolve_chat_avatar(runtime, chat, messages)
+                avatar, deals = await self.chat_extras(runtime, chat, messages, after, show_deals)
                 return {"avatar": avatar, "messages": [
                     {**message_data(m, account.id), **({"deal": deals[m.id]} if m.id in deals else {})}
                     for m in messages
@@ -974,7 +1027,7 @@ async def start_dashboard(
 
     async def asset(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
-        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "brand.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
+        if name not in {"app.css", "app.js", "profiles.css", "profiles.js", "photos.js", "demo-purchase.svg", "ledger.js", "brand.svg", "chat-weave.svg", "cabinet.css", "cabinet-hero.webp", "cabinet-tools.webp", "cabinet-overview-bg.webp", "cabinet-chats-bg.webp"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={"Cache-Control": "no-cache"})
 

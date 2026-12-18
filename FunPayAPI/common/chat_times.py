@@ -50,6 +50,24 @@ def message_clock(raw):
         return match[0].zfill(5)
 
 
+def message_day(raw):
+    """Moscow calendar date only when upstream actually provided a date."""
+    value = str(raw or "").strip()
+    try:
+        if re.fullmatch(r"[0-9]{10}|[0-9]{13}", value):
+            number = int(value) / (1000 if len(value) == 13 else 1)
+            dated = datetime.fromtimestamp(number, MOSCOW)
+        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}.*)?", value):
+            dated = datetime.fromisoformat(value)
+            if dated.tzinfo:
+                dated = dated.astimezone(MOSCOW)
+        else:
+            return None
+        return dated.date().isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def bookmark_clock(bookmark):
     for attr in ("data-last-message-time", "data-last-message-timestamp"):
         if clock := message_clock(bookmark.get(attr)):

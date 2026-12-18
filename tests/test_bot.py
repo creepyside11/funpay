@@ -1237,12 +1237,13 @@ def test_playerok_paid_priorities_exclude_free_and_sort_by_price():
 
 
 def test_conversation_actions_do_not_force_main_menu():
+    runtime = SimpleNamespace(account_key=9, account=SimpleNamespace(id=8))
     callbacks = {
         button.callback_data
-        for row in conversation_actions_keyboard(123).inline_keyboard
+        for row in conversation_actions_keyboard(runtime, 123).inline_keyboard
         for button in row
     }
-    assert callbacks == {"reply:123", "chat_full:123:0", "image_chat:123"}
+    assert callbacks == {"reply:9.8.3f", "chat_full:9.8.3f:0", "image_chat:9.8.3f"}
     assert "menu" not in callbacks
 
 
@@ -1587,8 +1588,8 @@ def test_official_plugin_seed_refreshes_already_installed_sources():
         for _query, args in refreshes
         if args[0] == TELEGRAM_CHANNEL_BOOST_PLUGIN_UUID
     )
-    assert channel_boost[3] == "1.2.0"
-    assert 'VERSION = "1.2.0"' in channel_boost[5]
+    assert channel_boost[3] == "1.2.1"
+    assert 'VERSION = "1.2.1"' in channel_boost[5]
     auto_smm = next(
         args
         for _query, args in refreshes

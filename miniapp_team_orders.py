@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import datetime
 
 from miniapp_sharing import member_name
 
@@ -27,6 +28,7 @@ ORDER_ID = re.compile(r"[A-Za-z0-9_-]{4,40}")
 TELEGRAM_ID = re.compile(r"[1-9][0-9]{0,15}")
 MAX_ORDER_IDS = 150
 HISTORY_LIMIT = 250
+LEDGER_PAGE = 25
 
 OWNER_MEMBERS = """
     SELECT DISTINCT ON (g.guest_id) g.guest_id,
@@ -57,6 +59,24 @@ GUEST_RECORDS = """
        AND ($3::text[] IS NULL OR r.order_id=ANY($3))
      ORDER BY r.updated_at DESC, r.order_id
      LIMIT $4
+"""
+
+# Only assigned orders belong in the payout ledger. Rows retained solely as
+# version tombstones after unassignment must never look like pending payouts.
+_LEDGER_SCOPE = """
+    FROM funpay_dashboard_team_orders r JOIN marketplace_accounts a ON a.id=r.account_id
+    WHERE a.id=$1 AND a.telegram_id=$2 AND a.marketplace='funpay' AND a.enabled
+      AND r.assignee_id IS NOT NULL AND ($3::bigint IS NULL OR r.assignee_id=$3)
+"""
+LEDGER_TOTALS = "SELECT COUNT(*) AS assigned, COUNT(r.paid_at) AS marked " + _LEDGER_SCOPE
+LEDGER_ROWS = """
+    SELECT r.order_id, r.assignee_id, r.paid_at, r.version, r.updated_at,
+           (SELECT n.alias FROM funpay_dashboard_guest_aliases n
+             WHERE n.account_id=r.account_id AND n.guest_id=r.assignee_id) AS alias
+""" + _LEDGER_SCOPE + """
+      AND ($4::boolean IS NULL OR (r.paid_at IS NOT NULL)=$4)
+      AND ($5::timestamptz IS NULL OR (r.updated_at, r.order_id) < ($5::timestamptz, $6::text))
+    ORDER BY r.updated_at DESC, r.order_id DESC LIMIT $7
 """
 
 # The eligibility and edit happen as one database operation. Lock the target
@@ -137,6 +157,51 @@ async def list_owned(db, owner, account, payload):
         "members": [{"id": str(ident), "name": label} for ident, label in names.items()],
         "records": [output(row, {**names, owner: "Я"}, include_alias=True) for row in rows],
         "self_id": str(owner),
+    }
+
+
+async def ledger_owned(db, owner, account, payload):
+    """Whole-account counts + one bounded, seek-paginated page. No FunPay calls."""
+    ident = payload.get("member")
+    if ident is not None:
+        if not isinstance(ident, str) or not TELEGRAM_ID.fullmatch(ident) or int(ident) >= 2**52:
+            raise ValueError("Неверный участник.")
+        ident = int(ident)
+    state = payload.get("state", "all")
+    if state not in ("all", "paid", "unpaid"):
+        raise ValueError("Неверный фильтр выплат.")
+    paid = {"all": None, "paid": True, "unpaid": False}[state]
+    stamp = ref = None
+    cursor = payload.get("cursor")
+    if cursor is not None:
+        if not isinstance(cursor, dict) or set(cursor) != {"at", "id"}:
+            raise ValueError("Обновите страницу ведомости.")
+        raw = cursor["at"]
+        if not isinstance(raw, str) or len(raw) > 40:
+            raise ValueError("Обновите страницу ведомости.")
+        try:
+            stamp = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError("Обновите страницу ведомости.") from exc
+        if stamp.tzinfo is None:
+            raise ValueError("Обновите страницу ведомости.")
+        ref = order_id(cursor["id"])
+    members = await db.fetch(OWNER_MEMBERS, account, owner)
+    names = {row["guest_id"]: member_name(row["guest_id"], row.get("alias"), row["guest_name"])
+             for row in members}
+    names[owner] = "Я"
+    totals = await db.fetchrow(LEDGER_TOTALS, account, owner, ident)
+    rows = await db.fetch(LEDGER_ROWS, account, owner, ident, paid, stamp, ref, LEDGER_PAGE + 1)
+    page = rows[:LEDGER_PAGE]
+    assigned, marked = int(totals["assigned"]), int(totals["marked"])
+    return {
+        "members": [{"id": str(i), "name": label} for i, label in names.items()],
+        "self_id": str(owner),
+        "totals": {"all": assigned, "paid": marked, "unpaid": assigned - marked},
+        "records": [{**output(row, names, include_alias=True), "updated_at": row["updated_at"].isoformat()}
+                    for row in page],
+        "next": {"at": page[-1]["updated_at"].isoformat(), "id": page[-1]["order_id"]}
+                if len(rows) > LEDGER_PAGE else None,
     }
 
 

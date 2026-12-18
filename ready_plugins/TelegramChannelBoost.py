@@ -33,7 +33,7 @@ from telethon.tl.types import ChatAdminRights, InputChannel
 
 
 NAME = "Telegram Channel Boost"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 DESCRIPTION = "Склад Telegram-каналов для нескольких лотов и нескольких Telethon-аккаунтов"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -270,8 +270,15 @@ async def _ensure_schema() -> None:
           FROM telegram_channel_boost_settings
          WHERE telegram_id=$1 AND lot_id IS NOT NULL AND lot_title IS NOT NULL
            AND service_id IS NOT NULL
-        ON CONFLICT (telegram_id, lot_id) DO NOTHING;
-
+        ON CONFLICT (telegram_id, lot_id) DO NOTHING
+        """,
+        _telegram_id(),
+    )
+    # asyncpg prepares parameterized queries. One command per call is
+    # required; each migration is idempotent and the legacy value is
+    # cleared only after all of the preceding steps succeed.
+    await _db().execute(
+        """
         UPDATE telegram_channel_boost_inventory AS inventory
            SET rule_id=rule.id, lot_id=rule.lot_id, lot_title=rule.lot_title
           FROM telegram_channel_boost_lot_rules AS rule
@@ -281,8 +288,12 @@ async def _ensure_schema() -> None:
                SELECT MIN(single_rule.id)
                  FROM telegram_channel_boost_lot_rules AS single_rule
                WHERE single_rule.telegram_id=inventory.telegram_id
-           );
-
+           )
+        """,
+        _telegram_id(),
+    )
+    await _db().execute(
+        """
         UPDATE telegram_channel_boost_jobs AS job
            SET rule_id=rule.id, lot_id=rule.lot_id,
                lot_title=COALESCE(job.lot_title, rule.lot_title)
@@ -293,8 +304,12 @@ async def _ensure_schema() -> None:
                SELECT MIN(single_rule.id)
                  FROM telegram_channel_boost_lot_rules AS single_rule
                 WHERE single_rule.telegram_id=job.telegram_id
-           );
-
+           )
+        """,
+        _telegram_id(),
+    )
+    await _db().execute(
+        """
         UPDATE telegram_channel_boost_settings AS settings
            SET lot_id=NULL, lot_title=NULL, updated_at=NOW()
          WHERE settings.telegram_id=$1 AND settings.lot_id IS NOT NULL

@@ -1,0 +1,12 @@
+{
+  "name": "funpay-cabinet-local-regressions",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Development-only Chromium and PostgreSQL fixtures; not installed on BotHost",
+  "scripts": { "test": "node --test *.cjs" },
+  "engines": { "node": ">=20" },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "playwright": "1.62.1"
+  }
+}

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import SendMessage
 
 from FunPayAPI import types
@@ -98,6 +98,46 @@ def test_retry_reschedules_one_destination_and_does_not_send_group_buttons():
         await manager._deliver_chat_notification(rt)
         manager.bot.send_message.assert_awaited_with(-100, "hello")
         db.execute.assert_awaited_with(outbox.FINISH, 11, "7", 50, -100, 1, None)
+    asyncio.run(run())
+
+
+def test_cabinet_shortcut_only_for_configured_active_account_and_numeric_chat():
+    mgr = RuntimeManager(AsyncMock(), AsyncMock(), SecretBox("test"))
+    rt = AccountRuntime(10, NS(id=5), None, account_key=11)
+    mgr.runtimes[10] = rt
+
+    def links():
+        return [b.web_app.url for row in mgr._chat_notification_buttons(rt, "91").inline_keyboard
+                for b in row if b.web_app]
+
+    assert links() == []
+    mgr.dashboard_url = "https://example.test/miniapp/"
+    assert links() == ["https://example.test/miniapp/?inbox_account=11&inbox_shop=5&inbox_chat=91"]
+    assert not any(b.web_app for row in mgr._chat_notification_buttons(rt, "users-5-7").inline_keyboard for b in row)
+    mgr.runtimes.pop(10)
+    assert links() == []
+
+
+def test_rejected_new_keyboard_falls_back_without_losing_notification():
+    async def run():
+        db = AsyncMock()
+        mgr = RuntimeManager(AsyncMock(), db, SecretBox("test"))
+        rt = AccountRuntime(10, NS(id=5), None, account_key=11)
+        mgr.runtimes[10] = rt
+        mgr.dashboard_url = "https://example.test/miniapp/"
+        db.fetchrow.return_value = {"destination": 10, "body": mgr.secrets.encrypt("hello"),
+                                    "chat_node": "7", "message_id": 50, "attempts": 1}
+        mgr.bot.send_message.side_effect = [
+            TelegramBadRequest(SendMessage(chat_id=10, text="hello"), "BUTTON_TYPE_INVALID"), None]
+        assert await mgr._deliver_chat_notification(rt)
+        first, retry = mgr.bot.send_message.await_args_list
+        assert first.args == retry.args == (10, "hello")
+        for call, with_app in [(first, True), (retry, False)]:
+            buttons = [b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+            assert any(b.web_app for b in buttons) is with_app
+            assert any(b.callback_data == "reply:b.5.7" for b in buttons)
+        db.execute.assert_awaited_once_with(outbox.FINISH, 11, "7", 50, 10, 1, None)
+
     asyncio.run(run())
 
 

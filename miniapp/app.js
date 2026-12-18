@@ -7,6 +7,10 @@
   const guest = params.has("guest");
   const guestId = params.get("guest");
   const demo = !guest && (document.documentElement.dataset.mode === "demo" || params.get("demo") === "1");
+  // A notification URL is just a shortcut, never an identity or permission.
+  const inboxParam = key => /^[1-9]\d{0,18}$/.test(params.get(key) || "") ? params.get(key) : null;
+  let inboxTarget = !guest && !demo && telegram?.initData && inboxParam("inbox_account") && inboxParam("inbox_chat")
+    ? {account:inboxParam("inbox_account"), shop:inboxParam("inbox_shop"), chat:inboxParam("inbox_chat")} : null;
   const pageTitles = { overview: "Обзор", orders: "Заказы", lots: "Лоты", chats: "Чаты", plugins: "Плагины", bot: "Бот", access: "Доступ к аккаунту" };
   const labels = {
     paid: "Оплачен", closed: "Закрыт", refunded: "Возврат",
@@ -50,9 +54,13 @@
   let data = { state: "loading", account: null, orders: [], lots: [], settings: {} };
   let settingsVersion = 0;
   let orderFilter = "all";
+  let orderBuyer = "", chatBuyer = "";
   let lotFilter = "all";
   let visiblePage = "";
+  let telegramNavigation = null;
   let fetching = false;
+  let installingSnapshot = false, orderEpoch = 0;
+  const marketJobs = new Map(), marketUpdated = new Map();
   let paging = null;
   let statsPeriod = 7;
 
@@ -146,6 +154,12 @@
     detail.replaceChildren(isOrder && item.buyer
       ? avatar(item.buyer, item.buyer_avatar)
       : tile(isOrder ? "bag" : "box", isOrder ? "violet" : "blue"), heading, description);
+    if (isOrder && item.buyer && data.account && can("chats")) {
+      const go = button("Найти чат покупателя", () => {
+        byId("detail").close(); showBuyerPage("chats", item.buyer);
+      }, "button buyer-hop");
+      go.prepend(icon("chat")); detail.append(go);
+    }
     const url = publicLink(kind, item.id, item.kind);
     if (url) {
       const link = element("a", "button button-primary", "Открыть на FunPay");
@@ -258,7 +272,9 @@
     if (lot.auto) top.append(element("span", "status on", "Автовыдача"));
     const bottom = element("span", "lot-bottom");
     bottom.append(element("b", "", money(lot.price, lot.currency)));
-    if (lot.amount != null) bottom.append(element("span", "", lot.amount + " шт."));
+    const stock = stockOf(lot);
+    const label = stock == null ? "Остаток не указан" : stock === 0 ? "0 шт. в наличии" : stock + " шт.";
+    bottom.append(element("span", "lot-stock " + (stock == null ? "unknown" : stock === 0 ? "empty-stock" : stock < 4 ? "low" : ""), label));
     button.append(top, element("strong", "", lot.title || lot.section || "Лот #" + lot.id), bottom);
     button.addEventListener("click", () => showDetail(lot, "lots"));
     return button;
@@ -352,7 +368,7 @@
 
   function dataMessage(items, empty) {
     if (data.state === "loading") return "Загрузка…";
-    if (items === null && fetching && data.account) return "Загрузка данных FunPay…";
+    if (items === null && (fetching || marketJobs.size) && data.account) return "Загрузка данных FunPay…";
     if (items === null || data.state === "unavailable") return "Данные недоступны. Попробуйте обновить.";
     if (data.state === "unlinked") return "Подключите FunPay в чате с ботом.";
     if (data.state === "disconnected") return "Переподключите FunPay в настройках аккаунта бота.";
@@ -460,6 +476,7 @@
   }
 
   function orderMatches(order) {
+    if (orderBuyer && normalizedBuyer(order.buyer) !== normalizedBuyer(orderBuyer)) return false;
     const matchesStatus = orderFilter === "all" || order.status === orderFilter
       || (orderFilter === "confirmation" && confirmable(order))
       || (orderFilter === "refund" && ["refunded", "partially_refunded"].includes(order.status));
@@ -469,12 +486,13 @@
   }
 
   async function loadMore() {
-    if (paging) return paging;
-    const cursor = data.next_cursor, current = data;
+    const cursor = data.next_cursor, current = data, epoch = orderEpoch;
+    if (paging?.current === current && paging.epoch === epoch) return paging.promise;
     if (!cursor) return;
     byId("more-orders").disabled = true;
-    paging = api("orders", {cursor}).then(page => {
-      if (current !== data || data.next_cursor !== cursor) return;
+    const pageJob = {current,epoch}; paging = pageJob;
+    pageJob.promise = api("orders", {cursor}).then(page => {
+      if (current !== data || epoch !== orderEpoch || data.next_cursor !== cursor) return;
       if (!Array.isArray(page.orders) || page.next_cursor === cursor) throw Error("Не удалось загрузить следующую страницу.");
       const orders = new Map(data.orders.map(o => [o.id,o]));
       page.orders.forEach(o => orders.set(o.id,o));
@@ -486,13 +504,14 @@
       drawOrders();
       if (visiblePage === "orders") void loadTeamOrders(true, page.orders.map(order => String(order.id)));
       drawActivity();
-    }).finally(() => { paging = null; byId("more-orders").disabled = false; });
-    return paging;
+    }).finally(() => { if (paging === pageJob) { paging = null; byId("more-orders").disabled = false; } });
+    return pageJob.promise;
   }
 
   function showStats() {
     if (!can("orders")) return;
     if (!data.account) return showNotice(dataMessage([], "Подключите FunPay."));
+    if (!Array.isArray(data.orders)) void loadMarketParts(["orders"]);
     if (!panel.open) panel.showModal();
     const version = ++panelVersion, content = byId("panel-content");
     byId("panel-title").textContent = "Статистика продаж";
@@ -550,7 +569,8 @@
   }
 
   function newTeamOrders(key = null) {
-    return {key, members:[], records:new Map(), self:null, filter:"all", ready:false, loading:false, error:""};
+    return {key, members:[], records:new Map(), known:new Set(), queue:new Set(), inflight:new Set(), job:null,
+      self:null, filter:"all", ready:false, loading:false, error:""};
   }
 
   let teamOrders = newTeamOrders(), teamEdit = null;
@@ -566,6 +586,7 @@
     byId("team-orders-tools").hidden = !visible;
     byId("team-member-names").hidden = !visible || guest;
     byId("team-orders-filters").hidden = !visible || !state.ready || guest;
+    byId("team-ledger-open").hidden = !visible || guest;
     byId("team-orders-caption").textContent = guest
       ? "Ваши назначения • только просмотр"
       : "Назначения и ручные отметки. Деньги не переводятся.";
@@ -583,39 +604,51 @@
     const key = data.account.key;
     if (teamOrders.key !== key) teamOrders = newTeamOrders(key);
     const state = teamOrders;
-    if (state.loading || (state.ready && !force)) return state.ready;
-    state.loading = true;
-    state.error = "";
-    const ids = orderIds && [...new Set(orderIds)].slice(0, 150);
-    const scoped = !!ids?.length;
-    paintTeamOrders();
-    try {
-      const result = demo ? {members:[{id:"1",name:"Вы"},...Object.entries(demoTeamNames).map(([id,name])=>({id,name:demoNames.get(id) || name}))],
-        self_id:"1", records:[...state.records.values()].map(record=>({...record,assignee_name:demoNames.get(record.assignee_id) || demoTeamNames[record.assignee_id] || record.assignee_name}))} : await api("team-orders", {
-          operation:"list", ...(scoped ? {order_ids:ids} : {})
-        });
-      if (state !== teamOrders || data.account?.key !== key) return false;
-      state.members = result.members;
-      state.self = result.self_id == null ? null : String(result.self_id);
-      if (!scoped) state.records.clear();
-      else for (const id of ids) state.records.delete(id);
-      for (const record of result.records) state.records.set(String(record.order_id), record);
-      state.ready = true;
-      return true;
-    } catch (e) {
-      if (state === teamOrders) state.error = e.message;
-      return false;
-    } finally {
-      if (state === teamOrders) {
-        state.loading = false;
-        drawOrders();
-      }
+    const visibleOrders = orderFilter === "confirmation" && !guest ? confirmationList.orders : data.orders || [];
+    for (const id of orderIds ?? visibleOrders.map(o => String(o.id))) {
+      if (!state.inflight.has(id) && (force || !state.known.has(id))) state.queue.add(id);
     }
+    if (state.job) return state.job;
+    if (!force && state.ready && !state.queue.size) return true;
+    state.loading=true; state.error=""; paintTeamOrders();
+    // Queue later pages even if they arrive while the first request is running.
+    // Absence from the most recent 250 changes is not proof of no assignee.
+    state.job = Promise.resolve().then(async () => {
+      do {
+        const ids = [...state.queue].slice(0,150);
+        for (const id of ids) state.queue.delete(id);
+        state.inflight = new Set(ids);
+        const before = new Map(ids.map(id => [id, state.records.get(id)]));
+        const result = demo ? demoTeamResult(ids) : await api("team-orders", {operation:"list",order_ids:ids});
+        if (state !== teamOrders || data.account?.key !== key) return false;
+        if (!Array.isArray(result.members) || !Array.isArray(result.records)) throw Error("Не удалось проверить отметки команды.");
+        state.members = result.members; state.self = result.self_id == null ? null : String(result.self_id);
+        const incoming = new Map(result.records.map(r => [String(r.order_id),r]));
+        for (const id of ids) {
+          const record = incoming.get(id), local = state.records.get(id);
+          if (record && (!local || local.version <= record.version)) state.records.set(id,record);
+          else if (!record && local === before.get(id)) state.records.delete(id);
+          state.known.add(id);
+        }
+        state.ready=true; state.inflight.clear(); drawOrders();
+        if (visiblePage !== "orders") state.queue.clear();
+      } while (state.queue.size);
+      return true;
+    }).catch(e => {
+      if (state === teamOrders) { state.error=e.message; state.queue.clear(); }
+      return false;
+    }).finally(() => {
+      state.job=null; state.loading=false; state.inflight.clear();
+      if (state === teamOrders) drawOrders();
+    });
+    return state.job;
   }
 
   function teamOrderMatches(order) {
     if (!teamOrders.ready || teamOrders.filter === "all" || guest) return true;
+    if (!teamOrders.known.has(String(order.id))) return false;
     const record = teamOrders.records.get(String(order.id));
+    if (teamOrders.filter === "unassigned") return record?.assignee_id == null;
     if (record?.assignee_id == null) return false;
     const mine = String(record.assignee_id) === teamOrders.self;
     return teamOrders.filter === "mine" ? mine
@@ -624,7 +657,7 @@
 
   function teamOrderRow(order) {
     const card = orderRow(order);
-    if (!teamEnabled() || !teamOrders.ready) return card;
+    if (!teamEnabled() || !teamOrders.ready || !teamOrders.known.has(String(order.id))) return card;
     const record = teamOrders.records.get(String(order.id));
     const assigned = record?.assignee_id != null;
     if (guest && !assigned) return card;
@@ -718,13 +751,16 @@
     errorAt("team-order-error");
     try {
       const result = demo ? {record:{order_id, assignee_id:assignee, assignee_name:teamOrders.members.find(x=>x.id===assignee)?.name || null,
-        paid, paid_at:paid ? new Date().toISOString() : null, version:version + 1}}
+        paid, paid_at:paid ? new Date().toISOString() : null, updated_at:new Date().toISOString(), version:version + 1}}
         : await api("team-orders", {operation:"set", order_id, assignee_id:assignee, paid, version});
       if (edit.state !== teamOrders) return;
       if (result.record == null) teamOrders.records.delete(order_id);
       else teamOrders.records.set(order_id, result.record);
+      if (demo && result.record) demoAssignments.set(order_id,result.record);
+      teamOrders.known.add(order_id);
       if (teamEdit === edit && teamEditor.open) teamEditor.close();
       drawOrders();
+      ledger.refresh();
       const savedRow = [...byId("orders-list").querySelectorAll(".team-order-row")]
         .find(row => row.dataset.teamOrderId === order_id);
       savedRow?.querySelector(".team-edit-button")?.focus({preventScroll:true});
@@ -748,6 +784,7 @@
   }
 
   function drawOrders() {
+    paintBuyerScope("order-buyer-filter", orderBuyer);
     paintTeamOrders();
     const isConfirmation = orderFilter === "confirmation" && !guest;
     byId("confirmation-filter").hidden = guest;
@@ -767,7 +804,8 @@
       return;
     }
     const orders = (data.orders || []).filter(order => orderMatches(order) && teamOrderMatches(order));
-    const empty = teamOrders.ready && teamOrders.filter !== "all"
+    const empty = orderBuyer ? "На загруженных страницах заказов этого покупателя не найдено."
+      : teamOrders.ready && teamOrders.filter !== "all"
       ? "На загруженных страницах таких заказов нет." : "Заказы не найдены";
     renderRows(list, orders, teamOrderRow, dataMessage(data.orders, empty));
     more.hidden=!data.next_cursor; more.disabled=!!paging; more.textContent="Загрузить ещё";
@@ -775,12 +813,40 @@
       ? "Неполные данные · пропущено строк " + data.orders_skipped : "Последние продажи на FunPay";
   }
 
+  const lotTitles = new Intl.Collator("ru",{numeric:true,sensitivity:"base"});
+  let lotCategorySource = null;
+  function stockOf(lot) {
+    return Number.isSafeInteger(lot.amount) && lot.amount>=0 ? lot.amount : null;
+  }
+  function resetLotFilters() {
+    lotFilter="all"; setFilter("lot-filters","all");
+    byId("lot-search").value=byId("lot-category").value="";
+    byId("lot-sort").value="source";
+  }
   function drawLots() {
-    const query = byId("lot-search").value.trim().toLowerCase().replace(/^#/, "");
-    const lots = (data.lots || []).filter((lot) => (lotFilter !== "auto" || lot.auto)
+    const original = Array.isArray(data.lots) ? data.lots : null;
+    const category = byId("lot-category"), sort = byId("lot-sort").value;
+    if (lotCategorySource !== original) {
+      lotCategorySource = original;
+      const keep = category.value;
+      const choices = [...new Set((original || []).map(x=>x.category).filter(Boolean))].sort(lotTitles.compare);
+      category.replaceChildren(new Option("Все категории",""),...choices.map(x=>new Option(x,x)));
+      if (choices.includes(keep)) category.value=keep;
+    }
+    const query = byId("lot-search").value.trim().toLocaleLowerCase("ru").replace(/^#/, "");
+    const lots = (original || []).filter((lot) => (!category.value || lot.category===category.value)
+      && (lotFilter!=="auto" || lot.auto) && (lotFilter!=="low" || (stockOf(lot)>0 && stockOf(lot)<=3))
+      && (lotFilter!=="empty" || stockOf(lot)===0)
       && [lot.title, lot.id, lot.category, lot.section].some((value) =>
-        String(value ?? "").toLowerCase().includes(query)));
-    renderRows(byId("lots-list"), lots, lotCard, dataMessage(data.lots, "Лоты не найдены"));
+        String(value ?? "").toLocaleLowerCase("ru").includes(query)));
+    if (sort==="stock") lots.sort((a,b)=>(stockOf(a) ?? Infinity)-(stockOf(b) ?? Infinity));
+    if (sort==="name") lots.sort((a,b)=>lotTitles.compare(a.title || "",b.title || ""));
+    const filtered=Boolean(query || category.value || lotFilter!=="all" || sort!=="source");
+    byId("lot-result").textContent=original ? "Показано: "+lots.length+" из "+original.length : "";
+    byId("lot-reset").hidden=!filtered;
+    byId("lot-controls").hidden=original?.length===0;
+    renderRows(byId("lots-list"), lots, lotCard, dataMessage(data.lots, filtered && original?.length
+      ? "Подходящих лотов нет. Измените условия или сбросьте фильтры." : "Лоты не найдены"));
   }
 
   function renderRows(container, items, builder, message) {
@@ -788,10 +854,42 @@
   }
 
   let chats = [], plugins = [], chatFilter = "all", pluginFilter = "all";
+  let pinsAvailable = true, pluginWrite = null;
   let conversation = null, panelVersion = 0, pending = 0, listVersion = 0;
+  // Only for the lifetime of this WebView. Buyer messages are never written
+  // to browser storage; a new account/permission context gets a clean slate.
+  const drafts = new Map(), activeSends = new Map();
+  let inboxScope = "", fileFor = null;
   const panel = byId("panel"), thread = byId("thread");
   const demoMessages = new Map();
+  let demoMessageId=0;
+  const demoPhotos=[];
+  let demoPhotoChars=0;
+  function rememberDemoPhoto(message,url){
+    message.localPhoto=url;demoPhotoChars+=url.length;demoPhotos.push(message);
+    // Keep the functional demo usable on low-memory phones. Production
+    // attachments are remote URLs and never enter this in-memory budget.
+    while(demoPhotoChars>16*1024*1024 && demoPhotos.length>1){
+      const old=demoPhotos.shift();demoPhotoChars-=old.localPhoto.length;
+      delete old.localPhoto;old.expiredDemoPhoto=true;
+    }
+  }
   const publicProfiles = window.FunPayProfiles.mount({byId, element, avatar, icon, api, demo});
+  const photoViewer = window.FunPayPhotos.mount({byId,demo});
+  const ledger = window.FunPayTeamLedger.mount({
+    byId, element, date:raw => dateLabel(raw,formatDate),
+    context:() => !guest && teamEnabled() ? data.account : null,
+    read:payload => demo ? Promise.resolve(demoLedger(payload)) : api("team-orders",payload),
+    edit:(row,members,self) => {
+      if (guest || !teamEnabled() || !byId("team-ledger").open) return;
+      if (teamOrders.key !== data.account.key) teamOrders = newTeamOrders(data.account.key);
+      teamOrders.members = members; teamOrders.self = self; teamOrders.ready = true;
+      teamOrders.known.add(row.order_id);
+      const current = teamOrders.records.get(row.order_id);
+      if (!current || row.version >= current.version) teamOrders.records.set(row.order_id,row);
+      openTeamOrder((data.orders || []).find(o => o.id === row.order_id) || {id:row.order_id});
+    }
+  });
 
   function errorAt(id, message = "") {
     byId(id).textContent = message;
@@ -800,7 +898,14 @@
 
   async function api(action, payload = {}) {
     if (demo || !telegram?.initData) throw Error("Откройте кабинет в Telegram.");
-    const account = data.account?.key;
+    const origin=data, account=origin.account?.key;
+    // A grant, account or seller can change while a request or its JSON body
+    // is in flight. Its 403/409 belongs to the old scope, not the new one.
+    const assertCurrent=()=>{
+      if(data===origin && data.account?.key===account)return;
+      const error=Error("Запрос относится к предыдущему состоянию кабинета.");
+      error.stale=true;throw error;
+    };
     pending++;
     try {
       const response = await fetch("/miniapp/api/" + (guest ? "shared/" : "") + action, {
@@ -808,6 +913,7 @@
         headers: { Authorization: "tma " + telegram.initData, "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, account, ...(guest ? {guest:guestId} : {}) }),
       });
+      assertCurrent();
       if ([401, 409].includes(response.status)) {
         const message = response.status === 401 ? "Сессия истекла. Откройте кабинет заново в Telegram."
           : "Аккаунт изменился. Обновите кабинет.";
@@ -818,15 +924,17 @@
         throw Error(message);
       }
       const result = await response.json();
+      assertCurrent();
       if (!response.ok) {
-        if (result.access_revoked) {
+        if (result.access_revoked || (guest && response.status === 403)) {
           resetPrivate();
           data = { state:"unavailable", settings:{}, orders:null, lots:null };
           render();
         }
-        throw Error(result.error || "Действие не выполнено.");
+        const error = Error(result.error || "Действие не выполнено.");
+        error.status = response.status;
+        throw error;
       }
-      if (account !== data.account?.key) throw Error("Обновите кабинет.");
       return result;
     } catch (e) {
       if (e instanceof TypeError || e instanceof SyntaxError) throw Error("Нет подтверждения от сервера. Проверьте данные перед повтором.");
@@ -836,7 +944,14 @@
 
   function resetPrivate() {
     listVersion++;
+    marketJobs.clear(); marketUpdated.clear(); orderEpoch++; paging = null;
+    inboxTarget = null;
+    orderBuyer = chatBuyer = "";
+    byId("inbox-entry").replaceChildren();
+    byId("inbox-entry").hidden = true;
     publicProfiles.close();
+    photoViewer.close();
+    ledger.close();
     teamOrders = newTeamOrders();
     teamEdit = null;
     if (teamEditor.open) teamEditor.close();
@@ -844,11 +959,29 @@
     for (const modal of [panel, thread, byId("detail"), byId("invite-sheet"), byId("quick-sheet"), confirmationSheet]) if (modal.open) modal.close();
     confirmationList = {orders:[], cursor:null, ready:false, loading:false, key:null, skipped:0, error:""};
     quickRevision++; quickKey=null; quickData=[]; quickLoaded=false; quickLoading=false; quickError="";
-    accessVersion++; accessData = null; accessLoading = false; accessRename = null;
+    accessVersion++; accessKey = null; accessData = null; accessLoading = false; accessRename = null;
+    clearInboxWork();
     conversation = null;
     chats = []; plugins = [];
-    for (const id of ["chat-list", "plugin-list", "panel-content", "messages", "detail-content"]) byId(id).replaceChildren();
-    byId("reply").value = "";
+    pluginWrite = null; pinsAvailable = true;
+    // Hidden screens are painted lazily; explicitly erase previously rendered
+    // private rows as soon as the account, grant or signed session changes.
+    for (const id of ["chat-list","plugin-list","panel-content","messages","detail-content","thread-name",
+      "orders-list","recent-orders","lots-list","chart","team-order-assignee","team-order-label","access-entries",
+      "invite-sheet-body","quick-body","confirmation-body","settings-list","notifications-list","quick-chips",
+      "panel-title","activity-detail","feedback","photo-info"]) byId(id).replaceChildren();
+    for (const id of ["order-search","lot-search","chat-search","plugin-search","reply"]) byId(id).value="";
+    lotCategorySource=null; byId("lot-category").replaceChildren(new Option("Все категории",""));
+    byId("lot-sort").value="source"; byId("lot-controls").open=false;
+    byId("lot-result").textContent=""; byId("lot-reset").hidden=true;
+    for (const id of ["order-buyer-filter","chat-buyer-filter"]) paintBuyerScope(id,"");
+    for (const id of ["inbox-total","inbox-unread","inbox-drafts"]) byId(id).textContent="0";
+    for (const id of ["activity-count","activity-today"]) byId(id).textContent="—";
+    byId("chat-count").textContent="Диалоги FunPay"; byId("plugin-count").textContent="Управление модулями FunPay";
+    byId("access-account-name").textContent="FunPay";
+    for (const tab of ["access-active-tab","access-invited-tab"]) byId(tab).querySelector("b").textContent="0";
+    activityDay=null; orderFilter=lotFilter=chatFilter=pluginFilter="all"; byId("plugin-state").value="all";
+    for(const id of ["order-filters","lot-filters","chat-filters","plugin-filters"]) setFilter(id,"all");
   }
 
   function button(label, fn, css = "button button-secondary") {
@@ -945,46 +1078,116 @@
 
   function drawPlugins() {
     const installed = plugins.filter(p => p.installed).length;
-    byId("plugin-count").textContent = "Установлено " + installed + " · Активно " + plugins.filter(p => p.enabled).length;
+    const active = plugins.filter(p => p.installed && p.enabled).length;
+    byId("plugin-count").replaceChildren(element("span","plugin-metric","Установлено: "+installed),element("span","plugin-metric enabled","Включено: "+active));
     const query = byId("plugin-search").value.trim().toLocaleLowerCase("ru");
-    const items = plugins.filter(p => (pluginFilter === "all" || p.installed === (pluginFilter === "installed"))
+    const status = byId("plugin-state"), pinnedTab = byId("plugin-filters").querySelector('[data-filter="pinned"]');
+    status.closest("label").hidden = pluginFilter === "catalog";
+    pinnedTab.disabled = !pinsAvailable;
+    byId("plugin-pin-note").hidden = pinsAvailable;
+    const items = plugins.filter(p => (pluginFilter === "all" || (pluginFilter === "pinned" ? p.installed && p.pinned
+      : p.installed === (pluginFilter === "installed")))
+      && (pluginFilter === "catalog" || status.value === "all" || (p.installed && p.enabled === (status.value === "on")))
       && (!query || [p.name,p.description].join(" ").toLocaleLowerCase("ru").includes(query)));
-    renderRows(byId("plugin-list"), items, p => {
-      const card = element("article", "panel plugin");
-      const head = element("div", "panel-head");
-      const label = element("div");
-      label.append(element("h2", "", p.name), element("p", "", "v" + p.version));
-      head.append(label);
-      if (p.installed) head.append(toggle(p.enabled, p.name, () => changePlugin(p, "enable")));
-      else head.append(tile("plug", "blue"));
-      card.append(head, element("p", "description", p.description));
+    items.sort((a,b) => Number(!!b.pinned)-Number(!!a.pinned) || Number(b.installed)-Number(a.installed));
+    byId("plugin-results").textContent = "Показано: " + items.length;
+    const list = byId("plugin-list");
+    if (!items.length) {
+      const empty = element("div","plugin-empty");
+      empty.append(tile(pluginFilter === "pinned" ? "pin" : "search","violet"),
+        element("strong","", pluginFilter === "pinned" && !query && status.value === "all" ? "Нет закреплённых плагинов" : "Плагины не найдены"),
+        element("p","", pluginFilter === "pinned" ? "Закрепите нужный плагин в разделе «Мои»." : "Попробуйте другое название или снимите фильтры."),
+        button(pluginFilter === "pinned" ? "К моим плагинам" : "Показать все", () => {
+          pluginFilter = pluginFilter === "pinned" ? "installed" : "all";
+          setFilter("plugin-filters", pluginFilter); byId("plugin-search").value = "";
+          status.value = "all"; drawPlugins(); byId("plugin-search").focus();
+        }));
+      list.replaceChildren(empty); return;
+    }
+    list.replaceChildren(...items.map(p => {
+      const card = element("article", "panel plugin plugin-card" + (p.pinned ? " is-pinned" : ""));
+      card.dataset.pluginId = p.uuid;
+      const head = element("div", "plugin-card-head"), label = element("div","plugin-label");
+      label.append(element("h2", "", p.name), element("span","plugin-version","Версия " + p.version));
+      head.append(tile("plug", p.installed ? "violet" : "blue"), label);
+      if (p.installed && pinsAvailable) {
+        const pin = button("", () => changePlugin(p, "pin"), "plugin-pin");
+        pin.append(icon("pin")); pin.title = (p.pinned ? "Открепить " : "Закрепить ") + p.name;
+        pin.setAttribute("aria-label",pin.title); pin.setAttribute("aria-pressed", String(!!p.pinned));
+        pin.disabled = !!pluginWrite; head.append(pin);
+      }
+      const state = element("span","plugin-badge "+(p.installed ? p.enabled ? "on" : "off" : "catalog"),
+        p.installed ? p.enabled ? "Включён" : "Выключен" : "В каталоге");
+      const statusLine = element("div","plugin-status-line");
+      statusLine.append(state);
+      if (p.installed) {
+        const control = toggle(p.enabled, (p.enabled ? "Выключить " : "Включить ") + p.name, () => changePlugin(p, "enable"));
+        control.disabled = !!pluginWrite; statusLine.append(control);
+      }
+      card.append(head, element("p", "description", p.description), statusLine);
       const actions = element("div", "plugin-actions");
-      if (!p.installed) actions.append(button("Установить", () => changePlugin(p, "install"), "button button-primary"));
+      if (!p.installed) actions.append(button("Установить и включить", () => changePlugin(p, "install"), "button button-primary"));
       else {
-        if (p.settings && p.enabled) actions.append(button("Настроить", () => openPanel(p.name, {tool:"plugin", uuid:p.uuid}), "button button-primary"));
-        else actions.append(element("small", "", p.enabled ? "Без настроек" : p.settings ? "Включите плагин для настройки" : "Выключен"));
-        if (!demo && !guest) actions.append(button("В боте", async () => {
+        if (p.settings && p.enabled) {
+          if (p.can_resume) {
+            actions.append(button("Продолжить настройку", () => openPanel(p.name, {tool:"plugin",uuid:p.uuid,resume:true}),"button button-primary"));
+            const note=element("small","plugin-resume-note","Остался незавершённый шаг. Введённый текст не хранится.");
+            actions.append(note);
+          } else actions.append(button("Настроить", () => openPanel(p.name, {tool:"plugin", uuid:p.uuid}), "button button-primary"));
+        }
+        else actions.append(element("small", "", p.settings ? "Для настройки включите плагин" : "Без отдельного меню настроек"));
+        const more = element("details","plugin-more"), summary = element("summary","","Ещё");
+        summary.setAttribute("aria-label","Другие действия: " + p.name); more.append(summary);
+        const menu = element("div","plugin-more-menu");
+        if (p.can_resume && p.settings && p.enabled) menu.append(button("Начать настройку заново", () => openPanel(p.name, {tool:"plugin",uuid:p.uuid})));
+        if (!demo && !guest) menu.append(button("Открыть в боте", async () => {
           try {
             const { telegram: url } = await api("plugin", {action:"telegram", uuid:p.uuid});
             if (pluginTelegramLink(url)) pluginTelegramButton("В боте", url).click();
           } catch (e) { showNotice(e.message); }
         }));
-        actions.append(button("Удалить", () => changePlugin(p, "delete"), "remove"));
+        menu.append(button("Удалить плагин", () => changePlugin(p, "delete"), "remove"));
+        more.append(menu); actions.append(more);
       }
       card.append(actions);
+      if (pluginWrite) for (const b of card.querySelectorAll("button")) b.disabled = true;
       return card;
-    }, dataMessage([], query ? "По запросу ничего не найдено." : pluginFilter === "installed" ? "Выберите плагин в каталоге." : "Нет доступных плагинов."));
+    }));
   }
 
   async function changePlugin(p, action) {
+    if (guest || !data.account || pluginWrite || !plugins.includes(p)) return;
     if (action === "delete" && !confirm("Удалить " + p.name + " вместе с его данными?")) return;
-    if (demo) {
-      p.installed = action !== "delete";
-      p.enabled = action === "install" || (action === "enable" && !p.enabled);
-    } else {
-      plugins = (await api("plugin", {action, uuid:p.uuid, value:!p.enabled, confirm:action === "delete" ? p.uuid : null})).plugins;
-    }
+    const op = {}, id = p.uuid; pluginWrite = op; listVersion++;
+    const enabled = !p.enabled, pinned = !p.pinned;
     drawPlugins();
+    try {
+      if (action === "pin") {
+        const result = demo ? {uuid:id,pinned} : await api("plugin", {action,uuid:id,value:pinned});
+        if (pluginWrite !== op) return;
+        if (result.uuid !== id || result.pinned !== pinned) throw Error("Закрепление не подтверждено. Обновите список.");
+        p.pinned = pinned;
+      } else if (demo) {
+        p.installed = action !== "delete";
+        p.enabled = action === "install" || (action === "enable" && enabled);
+        if (!p.installed) p.pinned = false;
+      } else {
+        const result = await api("plugin", {action, uuid:id, value:enabled, confirm:action === "delete" ? id : null});
+        if (pluginWrite !== op) return;
+        plugins = result.plugins; pinsAvailable = result.pins_available !== false;
+      }
+      byId("feedback").textContent = p.name + ": " + ({pin:pinned ? "закреплён" : "откреплён",
+        install:"установлен и включён", delete:"удалён", enable:enabled ? "включён" : "выключен"})[action] + ".";
+    } finally {
+      if (pluginWrite === op) {
+        pluginWrite = null;
+        if (visiblePage === "plugins") {
+          drawPlugins();
+          const card = [...byId("plugin-list").children].find(c => c.dataset.pluginId === id);
+          (action === "pin" ? card?.querySelector(".plugin-pin") : card?.querySelector("[role=switch]"))?.focus({preventScroll:true});
+        }
+      }
+    }
   }
 
   function can(permission) {
@@ -1003,6 +1206,28 @@
   let accessData = null, accessKey = null, accessVersion = 0, accessTab = "active", accessLoading = false;
   let accessRename = null;
   const demoNames = new Map(), demoTeamNames = {"2":"Алексей","3":"Мария"};
+  const demoAssignments = new Map();
+  function demoTeamResult(ids=null) {
+    if (!demoAssignments.size && data.orders?.length) {
+      for (const [pos,id,paid] of [[1,"2",false],[3,"3",false],[7,"2",true]]) {
+        const order=data.orders[pos]; if (!order) continue;
+        demoAssignments.set(order.id,{order_id:order.id,assignee_id:id,paid,paid_at:paid ? order.date : null,
+          updated_at:order.date,version:1});
+      }
+    }
+    const members=[{id:"1",name:"Я"},...Object.entries(demoTeamNames).map(([id,name])=>({id,name:demoNames.get(id) || name}))];
+    const names=new Map(members.map(m=>[m.id,m.name]));
+    const records=[...demoAssignments.values()].filter(r=>!ids || ids.includes(r.order_id))
+      .map(r=>({...r,assignee_name:names.get(r.assignee_id) || null}));
+    return {members, self_id:"1", records};
+  }
+  function demoLedger(payload) {
+    const result=demoTeamResult(), rows=result.records.filter(r=>r.assignee_id && (!payload.member || r.assignee_id===payload.member));
+    const marked=rows.filter(r=>r.paid).length;
+    return {...result, totals:{all:rows.length,paid:marked,unpaid:rows.length-marked}, next:null,
+      records:rows.filter(r=>payload.state==="all" || r.paid===(payload.state==="paid"))
+        .sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)))};
+  }
   const inviteSheet = byId("invite-sheet"), inviteBody = byId("invite-sheet-body");
 
   function demoAccess() {
@@ -1270,6 +1495,74 @@
     inviteBody.replaceChildren(panel); copy.focus();
   }
 
+  function addActionSearch(content, groups) {
+    const buttons = groups.flatMap(group => [...group.children]);
+    if (buttons.length < 7) return;
+    const box = element("div","action-search-box"), field = element("label","search");
+    const input = element("input"); input.type = "search"; input.maxLength = 100;
+    input.autocomplete = "off"; input.placeholder = "Найти действие в этом меню";
+    input.setAttribute("aria-label",input.placeholder);
+    field.append(icon("search"),input);
+    const status = element("small"); status.setAttribute("role","status");
+    const clear = button("Сбросить", () => { input.value = ""; apply(); input.focus(); }, "action-search-reset");
+    function normal(text) { return text.toLocaleLowerCase("ru").replace(/ё/g,"е").trim(); }
+    function apply() {
+      const words = normal(input.value).split(/\s+/).filter(Boolean);
+      let found = 0;
+      for (const control of buttons) {
+        control.hidden = !words.every(word => normal(control.textContent).includes(word));
+        if (!control.hidden) found++;
+      }
+      for (const group of groups) group.hidden = [...group.children].every(control => control.hidden);
+      status.textContent = words.length ? (found ? "Найдено: " + found : "Ничего не найдено. Измените запрос.") : "";
+      clear.hidden = !words.length;
+    }
+    input.oninput = apply;
+    box.append(field,clear,status); apply(); content.prepend(box);
+  }
+
+  function templateWorkbench(input, kind, rating) {
+    const kinds={status:["username","account_name","date","time"],
+      autoreply:["username","message_text","account_name","time"],
+      review:["username","stars","review_text","order_id"],
+      delivery:["product","username","order_id","order_title"]};
+    if(!Object.hasOwn(kinds,kind))return null;
+    const stars=Number.isInteger(rating)&&rating>=1&&rating<=5?String(rating):"5";
+    const sample={username:"Покупатель Демо",chat_name:"Покупатель Демо",account_name:"Демо-магазин",account_id:"123",
+      chat_id:"456",message_text:"Подскажите, товар в наличии?",date:"01.06.2030",full_date:"01.06.2030",
+      time:"14:30",full_time:"14:30:00",order_id:"DEMO1234",order_title:"Демо-товар",order_link:"https://funpay.com/orders/DEMO1234/",
+      stars,rating:stars,review_text:"Спасибо за заказ!",review_reply:"",product:"[пример строки со склада]"};
+    if(kind!=="delivery") delete sample.product;
+    if(kind!=="review"){sample.stars=sample.rating=sample.review_text="";}
+    if(kind!=="review"&&kind!=="delivery")sample.order_id=sample.order_title=sample.order_link="";
+    if(kind==="review"||kind==="delivery")sample.message_text="";
+    if(kind==="status")sample.message_text="#status";
+    const titles={username:"Покупатель",account_name:"Магазин",date:"Дата",time:"Время",message_text:"Вопрос покупателя",
+      stars:"Оценка",review_text:"Текст отзыва",order_id:"Номер заказа",order_title:"Название лота",product:"Товар со склада"};
+    const wrap=element("section","template-helper"), meter=element("p","template-meter"), box=element("details","template-lab");
+    const tabs=element("div","template-tokens"), preview=element("p","template-preview"), note=element("p","template-note");
+    box.append(element("summary","","Переменные и пример"),tabs,element("strong","","Пример на вымышленных данных"),preview,note);
+    for (const key of kinds[kind]){
+      const b=element("button","",titles[key]);b.type="button";b.title="Вставить $"+key;
+      b.setAttribute("aria-label",b.title+" · "+titles[key]);
+      b.onclick=()=>{
+        const start=input.selectionStart ?? input.value.length,end=input.selectionEnd ?? start, token="$"+key;
+        if(input.value.length-(end-start)+token.length>input.maxLength) return errorAt("panel-error","Для этой переменной не хватает места.");
+        input.setRangeText(token,start,end,"end");input.dispatchEvent(new Event("input",{bubbles:true}));input.focus({preventScroll:true});
+      };
+      tabs.append(b);
+    }
+    function update(){
+      const raw=input.value;
+      meter.textContent=raw.length+" / "+input.maxLength+" символов";
+      preview.textContent=Object.keys(sample).sort((a,b)=>b.length-a.length).reduce((s,k)=>s.replaceAll("$"+k,sample[k]),raw)
+        || "Начните вводить шаблон, чтобы увидеть пример.";
+      note.textContent=kind==="delivery"&&!raw.includes("$product")?"Без $product отправится только текст. Товар со склада не подставится."
+        :"Это только пример. Сообщение не отправляется.";
+    }
+    input.addEventListener("input",update);wrap.append(meter,box);update();return wrap;
+  }
+
   function openPanel(title, start) {
     if (!data.account) return showNotice(dataMessage([], "Подключите FunPay."));
     if (guest && !((start.tool === "fp_lot_create" && can("publish_lots"))
@@ -1278,6 +1571,7 @@
     if (!panel.open) panel.showModal();
     panel.removeAttribute("aria-busy");
     const version = ++panelVersion;
+    const root = {...start}; delete root.resume;
     const content = byId("panel-content");
     const step = async payload => {
       if (version !== panelVersion || !panel.open || panel.hasAttribute("aria-busy")) return;
@@ -1289,6 +1583,7 @@
         const result = await api("menu", payload);
         if (!panel.open || version !== panelVersion) return;
         content.replaceChildren();
+        const groups = [];
         for (const block of result.blocks) {
           content.append(element("p","menu-text",block.text));
           for (const row of block.rows) {
@@ -1297,7 +1592,7 @@
               const control = pluginMenuButton(item, id => step({step:result.step, button:id}), content);
               if (control) group.append(control);
             }
-            if (group.childElementCount) content.append(group);
+            if (group.childElementCount) { groups.push(group); content.append(group); }
           }
         }
         for (const alert of result.alerts) {
@@ -1315,6 +1610,8 @@
           if (stock) input.classList.add("private-plugin-input");
           const kind = result.input_kind;
           input.maxLength = ({review_template:999, delivery_template:3000, channel_prefix:64, "private-multiline":500499})[kind] || 12000;
+          if(!secret&&!stock && result.template_kind==="status")input.maxLength=600;
+          if(!secret&&!stock && result.template_kind==="autoreply")input.maxLength=1500;
           if (!stock && !secret && typeof result.input_value === "string") input.value = result.input_value;
           input.autocomplete = secret ? "new-password" : "off";
           input.autocapitalize = "none";
@@ -1324,12 +1621,16 @@
             : secret ? "Введите секретное значение" : stock ? "Добавьте позиции, по одной на строку"
               : kind === "review_template" ? "Шаблон ответа на отзыв"
               : kind === "delivery_template" ? "Шаблон сообщения покупателю"
-              : kind === "channel_prefix" ? "Префикс названия канала" : "Введите значение";
+              : kind === "channel_prefix" ? "Префикс названия канала" : result.template_kind==="status"?"Текст статуса"
+              : result.template_kind==="autoreply"?"Шаблон автоответа":"Введите значение";
           input.setAttribute("aria-label", input.placeholder);
           const submit = element("button","button button-primary",kind === "lot_search" ? "Найти"
             : stock ? "Пополнить склад" : ["review_template","delivery_template"].includes(kind)
-              ? "Сохранить шаблон" : kind === "channel_prefix" ? "Сохранить префикс" : "Продолжить");
-          form.append(input, submit);
+              ? "Сохранить шаблон" : kind === "channel_prefix" ? "Сохранить префикс" : result.template_kind==="status"?"Сохранить статус"
+              : result.template_kind==="autoreply"?"Сохранить шаблон":"Продолжить");
+          submit.type="submit";form.append(input);
+          if(!secret&&!stock){const helper=templateWorkbench(input,result.template_kind,result.sample_rating);if(helper)form.append(helper);}
+          form.append(submit);
           form.onsubmit = e => {
             e.preventDefault();
             const value = input.value.trim();
@@ -1347,16 +1648,17 @@
         if (["plugin","delivery","review_replies"].includes(start.tool)) {
           const nav = element("div","plugin-settings-nav");
           nav.append(element("strong","",start.tool === "plugin" ? "Настройки плагина" : title), button("В начало", () => {
-            if (!panel.hasAttribute("aria-busy")) openPanel(title, start);
+            if (!panel.hasAttribute("aria-busy")) openPanel(title, root);
           }));
           if (pluginTelegramLink(result.telethon)) nav.append(pluginTelegramButton("Telethon в Telegram", result.telethon));
           if (pluginTelegramLink(result.telegram)) nav.append(pluginTelegramButton("Открыть в боте", result.telegram));
           content.prepend(nav);
         }
+        if (start.tool === "plugin") addActionSearch(content, groups);
         panel.scrollTop = 0;
       } catch (e) {
         if (!panel.open || version !== panelVersion) return;
-        content.replaceChildren(button("Открыть меню заново", () => openPanel(title, start)));
+        content.replaceChildren(button("Открыть меню заново", () => openPanel(title, root)));
         errorAt("panel-error",e.message);
       }
       finally { wait.remove(); if (version === panelVersion) panel.removeAttribute("aria-busy"); }
@@ -1377,16 +1679,126 @@
     return node;
   }
 
+  const normalizedBuyer = value => String(value || "").trim().toLocaleLowerCase("ru");
+  function paintBuyerScope(id, name) {
+    const node = byId(id);
+    node.hidden = !name;
+    node.querySelector("strong").textContent = name;
+  }
+
+  function setFilter(id, value) {
+    for (const b of byId(id).querySelectorAll("[data-filter]"))
+      b.setAttribute("aria-pressed", String(b.dataset.filter === value));
+  }
+
+  function showBuyerPage(page, name) {
+    if (!data.account || !can(page) || !normalizedBuyer(name)) return;
+    if (page === "orders") {
+      orderBuyer = name; orderFilter = teamOrders.filter = "all";
+      byId("order-search").value = "";
+      setFilter("order-filters","all"); drawOrders();
+    } else {
+      chatBuyer = name; chatFilter = "all";
+      byId("chat-search").value = "";
+      setFilter("chat-filters","all"); drawChats();
+    }
+    // A name filter is a discovery aid, not identity verification. Never
+    // open/send to a conversation inferred from a (possibly recycled) name.
+    location.hash = page;
+  }
+
+  function clearInboxWork() {
+    drafts.clear(); activeSends.clear(); inboxScope = ""; fileFor = null;
+    if (conversation) { conversation.photo = null; conversation.photoTicket = null; }
+    byId("photo-thumb").removeAttribute("src");
+    byId("photo-review").hidden = true; byId("composer-note").hidden = true;
+    byId("photo").value = "";
+    byId("reply").value = "";
+  }
+
+  function syncInboxScope() {
+    const next = data.account && can("reply") ? JSON.stringify([guestId, data.account.key, data.account.id]) : "";
+    if (inboxScope !== next) { clearInboxWork(); inboxScope = next; }
+  }
+
+  function rememberDraft(c) {
+    if (!c || conversation !== c || c.scope !== inboxScope || !inboxScope) return;
+    const text = byId("reply").value;
+    const key = String(c.chat.id);
+    if (!text.trim()) drafts.delete(key);
+    else drafts.set(key, text.slice(0, 4000));
+  }
+
+  function syncComposer() {
+    const c = conversation;
+    if (!c) return;
+    const writable = !!inboxScope && c.scope === inboxScope && can("reply");
+    const busy = writable && activeSends.has(String(c.chat.id));
+    const input = byId("reply"), send = byId("reply-send"), note = byId("composer-note");
+    byId("compose").hidden = !writable;
+    byId("quick-toolbar").hidden = !writable;
+    // Keep an unrelated conversation usable while an older send completes.
+    byId("attach").disabled = input.disabled = !writable || busy;
+    byId("photo-remove").disabled = busy;
+    send.disabled = !writable || busy || !!c.photoTicket || (!c.photo && !input.value.trim());
+    send.setAttribute("aria-label", c.photo ? "Отправить фото" : "Отправить сообщение");
+    send.title = c.photo ? "Отправить фото" : "Отправить сообщение (Ctrl + Enter)";
+    byId("compose").setAttribute("aria-busy", String(!!(busy || c.photoTicket)));
+    byId("photo-review").hidden = !writable || !c.photo;
+    const thumb = byId("photo-thumb");
+    if (c.photo && writable) {
+      if (thumb.getAttribute("src") !== c.photo.url) thumb.src = c.photo.url;
+      byId("photo-info").textContent = c.photo.label;
+    } else thumb.removeAttribute("src");
+    const length = input.value.length;
+    note.hidden = !writable || !(busy || length || c.photoTicket);
+    note.textContent = busy ? "Отправляем…" : c.photoTicket ? "Готовим предпросмотр…" :
+      (length ? "Черновик до закрытия кабинета · " + length + " / 4000" : "");
+  }
+
+  async function preparePhoto(c, file) {
+    if (!file || !c || c !== conversation || !inboxScope || c.scope !== inboxScope || activeSends.has(String(c.chat.id))) return;
+    const ticket = {};
+    c.photoTicket = ticket; c.photo = null; errorAt("chat-error"); syncComposer();
+    try {
+      if (!file.size || file.size > 4 * 1024 * 1024 || !["image/jpeg","image/png"].includes(file.type))
+        throw Error("Выберите JPEG или PNG до 4 МБ.");
+      const url = await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(Error("Не удалось прочитать файл."));
+        reader.readAsDataURL(file);
+      });
+      if (c !== conversation || c.photoTicket !== ticket || c.scope !== inboxScope) return;
+      c.photo = {url, label:file.name || "Фото"};
+    } catch (e) {
+      if (conversation === c && c.photoTicket === ticket) errorAt("chat-error", e.message);
+    } finally {
+      if (conversation === c && c.photoTicket === ticket) { c.photoTicket = null; syncComposer(); }
+    }
+  }
+
   function drawChats() {
+    paintBuyerScope("chat-buyer-filter", chatBuyer);
     const q = byId("chat-search").value.toLocaleLowerCase("ru").trim();
-    const filtered = chats.filter(c => (chatFilter === "all" || c.unread)
-      && (c.name + " " + c.text).toLocaleLowerCase("ru").includes(q));
+    const draftOf = c => inboxScope ? drafts.get(String(c.id)) || "" : "";
+    const filtered = chats.filter(c => (!chatBuyer || normalizedBuyer(c.name) === normalizedBuyer(chatBuyer))
+      && (chatFilter === "all" || (chatFilter === "unread" ? c.unread : !!draftOf(c)))
+      && [c.name, c.text, draftOf(c)].some(v => String(v || "").toLocaleLowerCase("ru").includes(q)));
     const unread = chats.filter(c => c.unread).length;
     byId("chat-count").textContent = "Диалоги: " + chats.length + " · Непрочитанные: " + unread;
+    byId("inbox-total").textContent = String(chats.length);
+    byId("inbox-unread").textContent = String(unread);
+    byId("inbox-drafts").textContent = String(chats.filter(c => draftOf(c)).length);
+    byId("inbox-draft-tab").hidden = !can("reply");
     const list = byId("chat-list");
     if (!filtered.length) {
       return list.replaceChildren(q
         ? chatState("empty", "Поиск ничего не нашёл", "Попробуйте другое имя или слово из сообщения.")
+        : chatBuyer
+          ? chatState("empty", "Диалог не найден", "В текущем списке нет переписки с этим покупателем. Снимите фильтр, чтобы посмотреть другие диалоги.")
+        : chatFilter === "drafts"
+          ? chatState("empty", "Нет черновиков", "Начните ответ и закройте диалог. Текст останется здесь, пока открыт кабинет.")
         : chatFilter === "unread"
           ? chatState("empty", "Нет непрочитанных", "Все новые сообщения уже просмотрены.")
           : chatState("empty", "Диалогов пока нет", "Когда покупатели напишут на FunPay, переписка появится здесь."));
@@ -1396,7 +1808,9 @@
       const row = button("", () => openChat(chat), "order-row chat-row" + (chat.unread ? " unread" : ""));
       row.dataset.chatId = chat.id;
       const clock = typeof chat.time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(chat.time) ? chat.time : "";
-      if (chat.unread) row.setAttribute("aria-label", [chat.name, "непрочитанное сообщение", clock && clock + " МСК"].filter(Boolean).join(" · "));
+      const draft = draftOf(chat);
+      row.setAttribute("aria-label", [chat.name, chat.unread && "непрочитанное сообщение",
+        draft && "есть черновик", clock && clock + " МСК"].filter(Boolean).join(" · "));
       const summary = element("span", "chat-summary");
       const heading = element("span", "chat-row-heading");
       heading.append(element("strong", "row-title", chat.name));
@@ -1406,7 +1820,9 @@
         time.title = "Время последнего сообщения · МСК";
         heading.append(time);
       }
-      summary.append(heading, element("span", "row-meta", chat.text));
+      const preview = element("span", "row-meta", draft || chat.text);
+      if (draft) { preview.prepend(element("b", "draft-label", "Черновик: ")); row.classList.add("has-draft"); }
+      summary.append(heading, preview);
       const indicator = chat.unread ? element("span", "chat-unread-dot") : icon("arrow");
       if (!chat.unread) indicator.classList.add("chat-chevron");
       indicator.setAttribute("aria-hidden", "true");
@@ -1417,9 +1833,13 @@
   }
 
   function syncChatViewport() {
-    if (!thread.open || !window.visualViewport) return;
-    thread.style.setProperty("--thread-viewport-height", Math.round(window.visualViewport.height) + "px");
-    thread.style.setProperty("--thread-viewport-top", Math.round(window.visualViewport.offsetTop) + "px");
+    if (!thread.open) return;
+    const viewport=window.visualViewport, height=Math.round(viewport?.height || innerHeight);
+    // On Android the keyboard may shrink only visualViewport without
+    // updating CSS media queries. Keep the conversation visible above it.
+    thread.classList.toggle("short-viewport",height<=445 && (viewport?.width || innerWidth)<=950);
+    thread.style.setProperty("--thread-viewport-height",height+"px");
+    thread.style.setProperty("--thread-viewport-top",Math.round(viewport?.offsetTop || 0)+"px");
   }
 
   const defaultReplies = [
@@ -1434,7 +1854,7 @@
   let quickConversation = null, quickScreen = "list", quickQuery = "";
 
   function insertQuick(text, c) {
-    if (!c || conversation !== c || c.sending || !can("reply")) return;
+    if (!c || conversation !== c || activeSends.has(String(c.chat.id)) || !can("reply")) return;
     const input = byId("reply"), old = input.value;
     const separator = old && !/\s$/.test(old) ? "\n" : "";
     if (old.length + separator.length + text.length > input.maxLength) {
@@ -1445,6 +1865,7 @@
       return;
     }
     input.value = old + separator + text;
+    rememberDraft(c); syncComposer();
     if (quickSheet.open) quickSheet.close();
     input.focus();
     input.setSelectionRange(input.value.length,input.value.length);
@@ -1585,9 +2006,14 @@
   }
 
   function openChat(chat) {
-    const c = conversation = { chat, messages:new Map(), reviews:new Map(), displayed:false, loading:false, sending:false };
+    inboxTarget = null;
+    const c = conversation = { chat, scope:inboxScope, messages:new Map(), reviews:new Map(), displayed:false, loading:false, unseen:0 };
+    syncJump();
     drawThreadPeer(chat);
-    byId("reply").value = "";
+    const orders = byId("thread-orders");
+    orders.hidden = !can("orders") || !chat.name;
+    orders.setAttribute("aria-label", "Показать заказы покупателя " + chat.name);
+    byId("reply").value = inboxScope ? drafts.get(String(chat.id)) || "" : "";
     byId("photo").value = "";
     byId("older").hidden = true;
     byId("messages").replaceChildren(chatState("loading", "Загружаем переписку…"));
@@ -1596,8 +2022,9 @@
     syncChatViewport();
     if (!guest && !demo && quickKey !== data.account?.key) quickData=[];
     drawQuickToolbar(c);
-    void loadQuickReplies();
-    return historyPage(c);
+    syncComposer();
+    // Both endpoints share the account lock. Load the conversation first.
+    return historyPage(c).finally(() => { if (conversation === c) void loadQuickReplies(); });
   }
 
   function reviewCard(review) {
@@ -1618,9 +2045,21 @@
     return card;
   }
 
-  function displayMessages(c, stick, older = false) {
+  const feedDate = new Intl.DateTimeFormat("ru-RU",{timeZone:moscow,day:"numeric",month:"long",year:"numeric"});
+  const nearEnd = el => el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  const compareMessageIds = (a,b) => {
+    const x=String(a), y=String(b);
+    return x.length-y.length || (x<y?-1:x>y?1:0);
+  };
+  function syncJump() {
+    const node=byId("thread-jump"), c=conversation;
+    if(c && nearEnd(byId("timeline"))) c.unseen=0;
+    node.hidden=!c?.unseen;
+    node.textContent=c?.unseen ? "↓ Новые сообщения: "+c.unseen : "";
+  }
+  function displayMessages(c, stick, older = false, appendAfter = null) {
     const list = byId("timeline"), oldHeight = list.scrollHeight;
-    const messages = [...c.messages.values()].sort((a,b) => Number(a.id) - Number(b.id));
+    const messages = [...c.messages.values()].sort((a,b) => compareMessageIds(a.id,b.id));
     // A deal can appear in payment, completion, and review notices. Show
     // the current review once, on its latest loaded FunPay message.
     const latestNotice = new Map();
@@ -1628,14 +2067,33 @@
     const target = byId("messages");
     if (!messages.length) {
       target.replaceChildren(chatState("empty", "Сообщений пока нет", "Переписка появится после первого сообщения."));
-      c.displayed = true;
+      c.displayed = true; c.paintedLast=null;
       return;
     }
-    target.replaceChildren(...messages.map(m => {
+    const now=Date.now(), today=dayKey.format(now), yesterday=dayKey.format(now-86400000);
+    // A normal poll usually appends one new bubble. Keep existing nodes and
+    // decoded thumbnails in place. If a simultaneous send changed our tail,
+    // a review moved, or older content changed, rebuild from the verified map.
+    const from = !older && appendAfter && appendAfter===c.paintedLast
+      ? messages.findIndex(m=>compareMessageIds(m.id,appendAfter)>0) : -1;
+    const additions=(from>0 ? messages.slice(from) : messages).flatMap((m,offset) => {
+      const i=from>0 ? from+offset : offset;
+      const previous=messages[i-1];
+      let divider=null;
+      if (m.day && m.day!==previous?.day && /^\d{4}-\d{2}-\d{2}$/.test(m.day)) {
+        const date=new Date(m.day+"T12:00:00+03:00");
+        if (!Number.isNaN(date.getTime())) {
+          divider=element("time","feed-day",m.day===today?"Сегодня":m.day===yesterday?"Вчера":feedDate.format(date));
+          divider.dateTime=m.day;divider.title="Дата сообщений · МСК";
+        }
+      }
       const service = !m.mine && m.author === "FunPay" && !!m.deal;
       const bubble = element("div", "bubble" + (m.mine ? " mine" : service ? " service" : ""));
       const meta = element("small");
-      meta.append(element("span","",m.mine ? "Вы" : m.author));
+      const grouped=!!(previous && m.day && m.day===previous.day && !m.deal && !previous.deal
+        && !!m.mine===!!previous.mine && m.author===previous.author);
+      bubble.classList.toggle("grouped",grouped);
+      meta.append(element("span",grouped?"sr-only":"",m.mine ? "Вы" : m.author));
       if (m.time) {
         const time = element("time","",m.time);
         time.dateTime = m.time;
@@ -1658,7 +2116,13 @@
         const review = c.reviews.get(m.deal.id);
         if (review && latestNotice.get(m.deal.id) === m.id) bubble.append(reviewCard(review));
       }
-      if (m.image && (/^https:\/\//i.test(m.image) || (demo && m.image === "/miniapp/brand.svg"))) {
+      if (demo && m.localPhoto && /^data:image\/(?:jpeg|png);base64,/i.test(m.localPhoto)) {
+        const frame = element("button", "chat-image"), photo = element("img");
+        frame.type="button";frame.setAttribute("aria-label","Открыть фото в чате");
+        frame.onclick=()=>photoViewer.open({src:m.localPhoto,sender:"Вы",caption:m.text});
+        photo.alt = "Фото в демо-чате"; photo.src = m.localPhoto;
+        frame.append(photo); bubble.append(frame);
+      } else if (m.image && (window.FunPayPhotos.remote(m.image) || (demo && m.image === "/miniapp/demo-purchase.svg"))) {
         const link = element("a","chat-image");
         link.href = m.image;
         link.target = "_blank";
@@ -1668,41 +2132,64 @@
         photo.loading = "lazy";
         photo.referrerPolicy = "no-referrer";
         const candidates = Array.isArray(m.image_alternates) ? m.image_alternates : [];
-        const alternatives = candidates.filter(url => typeof url === "string" && /^https:\/\//i.test(url) && url !== m.image);
+        const alternatives = candidates.filter(url => window.FunPayPhotos.remote(url) && url !== m.image);
+        link.setAttribute("aria-label","Открыть фото в чате");
+        link.onclick = e => {
+          if(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button!==0)return;
+          if(photoViewer.open({src:photo.getAttribute("src"),originalUrl:m.image,alternates:candidates,
+            caption:m.text===m.image?"":m.text,sender:m.mine?"Вы":m.author}))e.preventDefault();
+        };
         photo.onerror = () => {
           const next = alternatives.shift();
           if (next) { photo.src = next; link.href = next; }
-          else { link.href = m.image; link.replaceChildren(element("span","text-link","Фото недоступно · Открыть оригинал")); }
+          else { link.href = m.image;link.onclick=null;link.setAttribute("aria-label","Открыть оригинал фото");
+            link.replaceChildren(element("span","text-link","Фото недоступно · Открыть оригинал")); }
         };
         photo.src = m.image;
         link.append(photo);
         bubble.append(link);
+      } else if (demo && m.expiredDemoPhoto) {
+        bubble.append(element("p","attachment-missing","Старое демо-фото убрано из памяти устройства."));
       } else if (m.has_image) {
         bubble.append(element("p","attachment-missing","Фото недоступно"));
       } else if (!m.text) {
         bubble.append(element("p","attachment-missing","Сообщение без текста"));
       }
-      return bubble;
-    }));
-    c.displayed = true;
+      return divider ? [divider,bubble] : [bubble];
+    });
+    if(from>0) target.append(...additions); else target.replaceChildren(...additions);
+    c.displayed = true; c.paintedLast=messages.at(-1).id;
     if (older) list.scrollTop += list.scrollHeight - oldHeight;
     else if (stick) list.scrollTop = list.scrollHeight;
+    syncJump();
+  }
+
+  async function inboxRead(action, payload, current) {
+    // The server intentionally declines concurrent history reads during a
+    // write. Briefly retry *only* these idempotent reads while still relevant.
+    for (const delay of [0, 300, 900]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (!current()) return null;
+      try { return await api(action, payload); }
+      catch (error) { if (error.status !== 429 || delay === 900) throw error; }
+    }
   }
 
   async function historyPage(c, older = false) {
-    if (!c || c.loading || c.sending) return;
+    if (!c || c.loading) return;
     c.loading = true;
     const olderButton = byId("older");
     if (older) {
       olderButton.disabled = true;
       olderButton.textContent = "Загружаем…";
     }
-    const before = older ? [...c.messages.keys()].sort((a,b)=>Number(a)-Number(b))[0] : undefined;
+    const boundary=[...c.messages.keys()].sort(compareMessageIds);
+    const before = older ? boundary[0] : undefined;
     try {
-      const after = !older && c.messages.size
-        ? [...c.messages.keys()].sort((a,b)=>Number(b)-Number(a))[0] : undefined;
-      const result = demo ? {messages: demoMessages.get(c.chat.id)} : await api("history", {chat:c.chat.id, before, after});
-      if (conversation !== c) return;
+      const after = !older ? boundary.at(-1) : undefined;
+      const result = demo ? {messages: demoMessages.get(c.chat.id)}
+        : await inboxRead("history", {chat:c.chat.id, before, after}, () => conversation === c);
+      if (!result || conversation !== c) return;
       const { messages } = result;
       if (result.avatar && c.chat.avatar !== result.avatar) {
         c.chat.avatar = result.avatar;
@@ -1712,23 +2199,29 @@
         drawChats();
       }
       const list = byId("timeline");
-      const stick = !c.messages.size || list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+      const stick = !c.messages.size || nearEnd(list);
       if (!c.messages.size || older) byId("older").hidden = demo || !messages.length;
       let changed = !c.displayed;
+      let appendAfter=!older && c.displayed ? after : null;
       for (const m of messages) {
+        if (!m || !/^(?:0|[1-9]\d{0,18})$/.test(String(m.id))) continue;
+        m.id=String(m.id);
         const previous = c.messages.get(m.id);
         if (!m.time) m.time = previous?.time;
+        if (!m.day) m.day = previous?.day;
+        if (!older && !stick && after && !previous && !m.mine && compareMessageIds(m.id,after)>0) c.unseen++;
         if (m.deal && Object.hasOwn(m.deal, "review")) {
-          if (JSON.stringify(c.reviews.get(m.deal.id)) !== JSON.stringify(m.deal.review)) changed = true;
+          if (JSON.stringify(c.reviews.get(m.deal.id)) !== JSON.stringify(m.deal.review)) {changed=true;appendAfter=null;}
           c.reviews.set(m.deal.id, m.deal.review);
         }
         if (!m.deal) m.deal = previous?.deal;
         if (JSON.stringify(previous) !== JSON.stringify(m)) {
+          if(previous || m.deal || (after && compareMessageIds(m.id,after)<=0)) appendAfter=null;
           c.messages.set(m.id,m);
           changed = true;
         }
       }
-      if (changed) displayMessages(c,stick,older);
+      if (changed) displayMessages(c,stick,older,appendAfter);
       if (!c.sendFailed) errorAt("chat-error");
     } catch (e) {
       if (conversation === c) {
@@ -1745,37 +2238,42 @@
     }
   }
 
-  async function sendReply(photo) {
-    if (!can("reply")) return;
-    const c = conversation, input = byId("reply"), text = input.value.trim();
-    if (!c || c.sending || (!photo && !text)) return;
-    c.sending = true;
-    const fields = [...byId("compose").elements];
-    fields.forEach(node => node.disabled = true);
+  async function sendReply() {
+    const c = conversation, input = byId("reply"), raw = input.value, text = raw.trim();
+    if (!c || !can("reply") || !inboxScope || c.scope !== inboxScope || c.photoTicket) return;
+    const key = String(c.chat.id), photo = c.photo, op = {};
+    if (activeSends.has(key) || (!photo && !text)) return;
+    rememberDraft(c); activeSends.set(key, op); syncComposer(); errorAt("chat-error");
     try {
       let sent;
-      if (photo) {
-        if (demo) throw Error("Фото можно отправить в Telegram-кабинете.");
-        if (photo.size > 4194304 || !["image/jpeg","image/png"].includes(photo.type)) throw Error("Нужен JPEG или PNG до 4 МБ.");
-        const image = await new Promise((resolve,reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result.split(",")[1]);
-          reader.onerror = () => reject(Error("Не удалось прочитать файл."));
-          reader.readAsDataURL(photo);
-        });
-        if (conversation !== c) return;
-        sent = (await api("image",{chat:c.chat.id,image})).sent;
-      } else if (demo) {
-        sent = {id:String(Date.now()),text,mine:true,time:new Date().toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit",timeZone:moscow})};
-        demoMessages.get(c.chat.id).push(sent);
-      } else sent = (await api("send",{chat:c.chat.id,text})).sent;
-      if (conversation !== c) return;
-      if (!photo) input.value = "";
-      c.sendFailed = false;
-      errorAt("chat-error");
-      c.messages.set(sent.id,sent);
+      if (demo) {
+        sent = {id:String(demoMessageId=Math.max(Date.now(),demoMessageId+1)),text:photo ? "" : text, mine:true,day:dayKey.format(Date.now()),
+          time:new Date().toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit",timeZone:moscow})};
+        if (photo) rememberDemoPhoto(sent,photo.url);
+        demoMessages.get(key).push(sent);
+      } else {
+        const result = photo
+          ? await api("image", {chat:key, image:photo.url.split(",")[1]})
+          : await api("send", {chat:key, text});
+        sent = result.sent;
+      }
+      if (activeSends.get(key) !== op || c.scope !== inboxScope) return;
+      if (!sent || !/^[1-9]\d{0,18}$/.test(String(sent.id))) throw Error("Нет подтверждения от сервера. Проверьте переписку перед повтором.");
+      sent.id=String(sent.id);
+      const current = conversation?.scope === c.scope && String(conversation.chat.id) === key ? conversation : null;
+      if (!photo && drafts.get(key) === raw) {
+        drafts.delete(key);
+        if (current && input.value === raw) input.value = "";
+      }
+      const appendAfter=!demo && current?.paintedLast && !current.messages.has(sent.id) && !sent.deal
+        && compareMessageIds(sent.id,current.paintedLast)>0 ? current.paintedLast : null;
+      if (current) {
+        if (current.photo === photo) current.photo = null;
+        current.sendFailed = false; errorAt("chat-error");
+        current.messages.set(sent.id,sent);
+      }
       const row = chats.find(chat => chat.id === c.chat.id) || c.chat;
-      if (!row.last_message_id || !sent.id || BigInt(sent.id) >= BigInt(row.last_message_id)) {
+      if (!/^[1-9]\d*$/.test(row.last_message_id || "") || BigInt(sent.id) >= BigInt(row.last_message_id)) {
         const preview = {text:photo ? "Изображение" : text, unread:false,
           time:demo ? sent.time : sent.inbox_time ?? null};
         if (/^[1-9]\d*$/.test(sent.id)) preview.last_message_id = sent.id;
@@ -1783,18 +2281,20 @@
         if (row !== c.chat) Object.assign(row, preview);
       }
       drawChats();
-      displayMessages(c,true);
+      if (current) displayMessages(current,true,false,appendAfter);
     } catch(e) {
-      if (conversation === c) { c.sendFailed = true; errorAt("chat-error",e.message); }
+      if (activeSends.get(key) === op && conversation?.scope === c.scope && String(conversation.chat.id) === key) {
+        conversation.sendFailed = true; errorAt("chat-error", e.message);
+      }
     } finally {
-      c.sending = false;
-      fields.forEach(node => node.disabled = false);
+      if (activeSends.get(key) === op) { activeSends.delete(key); syncComposer(); }
     }
   }
 
   async function loadList(silent = false) {
     if (!["chats","plugins"].includes(visiblePage)) return;
     const isChat = visiblePage === "chats";
+    if (!isChat && pluginWrite) return;
     const list = byId(isChat ? "chat-list" : "plugin-list");
     const version = ++listVersion;
     if (!data.account) {
@@ -1807,10 +2307,17 @@
       list.replaceChildren(isChat ? chatState("loading", "Загружаем диалоги…") : element("p","empty","Загрузка…"));
     }
     try {
-      const result = demo ? {chats,plugins} : await api(visiblePage);
-      if (version !== listVersion) return;
-      if (isChat) { chats = result.chats; drawChats(); }
-      else { plugins = result.plugins; drawPlugins(); }
+      const result = demo ? {chats,plugins} : isChat
+        ? await inboxRead("chats", {}, () => version === listVersion && visiblePage === "chats")
+        : await api(visiblePage);
+      if (!result || version !== listVersion) return;
+      if (isChat) { chats = result.chats; drawChats(); openNotificationChat(); }
+      else {
+        plugins = result.plugins;
+        pinsAvailable = result.pins_available !== false;
+        if (!pinsAvailable && pluginFilter === "pinned") { pluginFilter = "installed"; setFilter("plugin-filters", pluginFilter); }
+        drawPlugins();
+      }
     } catch(e) {
       if (version === listVersion && !silent)
         list.replaceChildren(isChat ? chatState("error", "Диалоги недоступны", e.message, () => loadList())
@@ -1820,17 +2327,39 @@
     }
   }
 
+  function openNotificationChat() {
+    if (!inboxTarget || !data.account || visiblePage !== "chats") return;
+    const target = inboxTarget;
+    inboxTarget = null;
+    const notice = byId("inbox-entry");
+    // Never switch an active bot account merely because a link was opened.
+    if (String(data.account.key) !== target.account || String(data.account.id) !== target.shop) {
+      notice.hidden = false;
+      notice.textContent = "Уведомление относится к другому аккаунту. Диалог не открыт.";
+      if (data.accounts?.some(a => String(a.key) === target.account)) {
+        const link = element("a", "text-link", "Выбрать аккаунт в настройках");
+        link.href = "#bot"; notice.append(link);
+      }
+      return;
+    }
+    const match = chats.find(c => String(c.id) === target.chat);
+    if (match) { notice.hidden = true; if (!thread.open) void openChat(match); return; }
+    notice.hidden = false;
+    notice.textContent = "Диалог из уведомления не найден в текущем списке FunPay. Выберите чат вручную.";
+  }
+
   function setup() {
     if (demo) {
       chats = ["FrostFox","arcadia","wintercat","redfall"].map((name,i) => {
         const text = ["Добрый вечер! Товар в наличии?","Спасибо, всё получил!","Когда будет пополнение?","Заказ оплатил"][i];
         const messages = [{id:"1",text,author:name,time:"14:05"}];
         if (i === 0) {
-          messages.unshift({id:"0",image:"/miniapp/brand.svg",author:name,time:"14:04"});
+          messages.unshift({id:"0",image:"/miniapp/demo-purchase.svg",author:name,time:"14:04"});
           messages.push({id:"2",author:"FunPay",text:"Покупатель оставил отзыв о заказе.",time:"14:18",
             deal:{id:"DEMO387",price:1090,currency:"RUB",
               review:{rating:5,comment:"Быстро ответили, заказ получил. Спасибо!",reply:"Спасибо за отзыв! Рады помочь."}}});
         }
+        for(const m of messages)m.day=dayKey.format(Date.now());
         demoMessages.set(String(i), messages);
         return {id:String(i),name,text,unread:i%2===0,time:i === 0 ? "14:18" : "14:05"};
       });
@@ -1860,6 +2389,7 @@
       return loadMore().catch(e => showNotice(e.message));
     };
     byId("team-orders-refresh").onclick = () => void loadTeamOrders(true);
+    byId("team-ledger-open").onclick = () => ledger.open();
     bindFilter("team-orders-filters", value => { teamOrders.filter = value; drawOrders(); });
     byId("team-order-close").onclick = () => teamEditor.close();
     teamEditor.onclose = () => {
@@ -1873,8 +2403,10 @@
     confirmationSheet.onclose = () => confirmationBody.replaceChildren();
     byId("panel-close").onclick = () => panel.close();
     panel.onclose = async () => {
+      if (panel.open) return;
       panelVersion++;
       byId("panel-content").replaceChildren();
+      if (!guest && !demo && data.account && visiblePage==="plugins") { await loadList(true); return; }
       if (guest || demo || !data.account || visiblePage !== "bot") return;
       try {
         settingsVersion++;
@@ -1884,10 +2416,23 @@
       } catch(e) { showNotice(e.message); }
     };
     byId("open-own-profile").onclick = () => publicProfiles.open({name:data.account?.name});
+    byId("order-buyer-filter").querySelector("button").onclick = () => { orderBuyer = ""; drawOrders(); byId("order-search").focus(); };
+    byId("chat-buyer-filter").querySelector("button").onclick = () => { chatBuyer = ""; drawChats(); byId("chat-search").focus(); };
+    byId("thread-orders").onclick = () => {
+      if (!conversation || !can("orders")) return;
+      const buyer = conversation.chat.name; thread.close(); showBuyerPage("orders", buyer);
+    };
     byId("thread-close").onclick = () => thread.close();
+    byId("timeline").onscroll=syncJump;
+    byId("thread-jump").onclick=()=>{const t=byId("timeline");t.scrollTop=t.scrollHeight;syncJump();t.focus({preventScroll:true});};
     thread.onclose = () => {
+      if (thread.open) return;
+      photoViewer.close();
       if (quickSheet.open) quickSheet.close();
-      conversation = null; byId("messages").replaceChildren();
+      fileFor = null; conversation = null; syncJump();
+      byId("messages").replaceChildren(); byId("reply").value = "";
+      byId("photo-thumb").removeAttribute("src"); byId("photo-review").hidden = true;
+      if (visiblePage === "chats" && data.account) drawChats();
     };
     byId("quick-open").onclick = openQuickReplies;
     byId("quick-close").onclick = () => quickSheet.close();
@@ -1900,17 +2445,25 @@
       byId("older").textContent = "Ранние сообщения";
     });
     byId("older").onclick = () => historyPage(conversation,true);
-    byId("attach").onclick = () => byId("photo").click();
+    byId("attach").onclick = () => { fileFor = conversation; byId("photo").click(); };
     byId("photo").onchange = e => {
-      const file = e.target.files[0];
-      if (file && confirm("Отправить фото в чат с " + conversation.chat.name + "?")) sendReply(file);
-      e.target.value = "";
+      const c = fileFor, file = e.target.files[0];
+      fileFor = null; e.target.value = "";
+      if (c === conversation) void preparePhoto(c, file);
+    };
+    byId("photo-remove").onclick = () => { if (conversation) { conversation.photo = null; syncComposer(); } };
+    byId("reply").oninput = () => { rememberDraft(conversation); syncComposer(); };
+    byId("reply").onkeydown = event => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing && !event.repeat) {
+        event.preventDefault(); if (!byId("reply-send").disabled) void sendReply();
+      }
     };
     byId("compose").onsubmit = e => { e.preventDefault(); sendReply(); };
     byId("chat-search").oninput = drawChats;
     bindFilter("chat-filters", v => { chatFilter = v; drawChats(); });
     bindFilter("plugin-filters", v => { pluginFilter = v; drawPlugins(); });
     byId("plugin-search").oninput = drawPlugins;
+    byId("plugin-state").onchange = drawPlugins;
     byId("accounts").onchange = async e => {
       const select = e.target;
       select.disabled = true;
@@ -1925,11 +2478,12 @@
       if (document.hidden || pending || demo || !data.account) return;
       if (conversation) historyPage(conversation);
       else if (visiblePage === "chats") loadList(true);
-      else if (guest) api("snapshot?fast=1").catch(e => showNotice(e.message));
+      else if (guest) readIdentity().catch(e => {if(!e.stale)showNotice(e.message);});
     }, 12000);
   }
 
   function render() {
+    syncInboxScope();
     const account = data.account;
     document.body.dataset.state = data.state;
     byId("access-control").hidden = guest || !account;
@@ -1987,13 +2541,19 @@
     const select = byId("accounts");
     select.hidden = !(data.accounts?.length > 1);
     select.replaceChildren(...(data.accounts || []).map(a => new Option(a.name, a.key, false, a.key === account?.key)));
-    drawActivity();
-    renderRows(byId("recent-orders"), (data.orders || []).slice(0, 4), orderRow, dataMessage(data.orders, "Пока нет заказов"));
-    drawOrders();
-    if (visiblePage === "orders" && teamEnabled() && teamOrders.key !== account?.key) void loadTeamOrders();
-    drawLots();
-    drawSettings("settings-list", automate);
-    drawSettings("notifications-list", notifications);
+    paintPage(visiblePage);
+    if (visiblePage === "orders" && teamEnabled() && (!teamOrders.error || teamOrders.key !== account?.key)) void loadTeamOrders();
+  }
+
+  function paintPage(page) {
+    if (page==="overview") {
+      drawActivity();
+      renderRows(byId("recent-orders"), (data.orders || []).slice(0,4), orderRow, dataMessage(data.orders,"Пока нет заказов"));
+    } else if (page==="orders") drawOrders();
+    else if (page==="lots") drawLots();
+    else if (page==="bot") {
+      drawSettings("settings-list",automate); drawSettings("notifications-list",notifications);
+    }
   }
 
   function demoData() {
@@ -2043,6 +2603,83 @@
     byId("notice").textContent = message;
   }
 
+  function marketParts(page) {
+    return (page === "overview" ? ["orders","lots"] : ["orders","lots"].includes(page) ? [page] : []).filter(can);
+  }
+
+  async function readIdentity() {
+    const previous=data, version=settingsVersion;
+    const fresh=await api("snapshot?fast=1");
+    if (data !== previous) return;
+    const same = previous.account && fresh.account && previous.account.key === fresh.account.key
+      && previous.account.id === fresh.account.id && previous.state === fresh.state
+      && (!guest || [...(previous.permissions || [])].sort().join("|") === [...(fresh.permissions || [])].sort().join("|"));
+    // No earlier owner's prices, chats or capabilities survive a scope change.
+    if (!same) {
+      if (previous.account) resetPrivate();
+      data=fresh;
+    } else {
+      data.account=fresh.account; data.accounts=fresh.accounts; data.user=fresh.user;
+      if(version===settingsVersion) data.settings=fresh.settings;
+    }
+    installingSnapshot=true;
+    try { render(); } finally { installingSnapshot=false; }
+  }
+
+  async function loadMarketParts(parts, force=false) {
+    if (demo || !data.account || data.state !== "connected") return;
+    const current=data, key=data.account.key, subject=data.account.id;
+    const jobs=[];
+    for (const part of parts.filter(can)) {
+      let job=marketJobs.get(part);
+      if (job?.current === current) {jobs.push([part,job.promise]);continue;}
+      if (!force && Array.isArray(data[part]) && Date.now()-(marketUpdated.get(part)||0)<60000) continue;
+      job={current}; marketJobs.set(part,job);
+      const version=settingsVersion;
+      job.promise=Promise.resolve().then(async()=>{
+        const fresh=await api("snapshot?part="+part);
+        if (data !== current || marketJobs.get(part)!==job) return;
+        if (fresh.account?.key !== key || fresh.account?.id !== subject) {
+          resetPrivate();
+          data={state:"unavailable",settings:{},orders:null,lots:null};render();
+          throw Error("Аккаунт изменился. Обновите кабинет.");
+        }
+        if (guest && [...(fresh.permissions || [])].sort().join("|") !== [...(current.permissions || [])].sort().join("|")) {
+          resetPrivate(); data={state:"unavailable",settings:{},orders:null,lots:null};render();
+          throw Error("Права доступа изменились. Обновите кабинет.");
+        }
+        if (!Array.isArray(fresh[part])) throw Error(part==="orders" ? "Продажи недоступны" : "Лоты недоступны");
+        data.account=fresh.account;
+        if (version===settingsVersion) data.settings=fresh.settings;
+        data[part]=fresh[part]; marketUpdated.set(part,Date.now());
+        if(part==="orders") {
+          orderEpoch++; paging=null; data.next_cursor=fresh.next_cursor;
+          data.has_more_orders=fresh.has_more_orders; data.orders_skipped=fresh.orders_skipped;
+          if(panel.open && byId("panel-title").textContent==="Статистика продаж") showStats();
+        }
+        render();
+      }).catch(e=>{
+        // A late failure from a previous identity must not overwrite the
+        // current account's notice. A deliberate fail-closed reset has none.
+        if (data!==current && data.account) return;
+        throw e;
+      }).finally(()=>{if(marketJobs.get(part)===job)marketJobs.delete(part);});
+      jobs.push([part,job.promise]);
+    }
+    const outcomes=await Promise.allSettled(jobs.map(([,promise])=>promise));
+    const relevant=marketParts(visiblePage);
+    if(panel.open && byId("panel-title").textContent==="Статистика продаж") relevant.push("orders");
+    const errors=outcomes.flatMap((outcome,i)=>outcome.status==="rejected" && relevant.includes(jobs[i][0])
+      ? [outcome.reason.message] : []);
+    if(errors.length) {
+      const message=[...new Set(errors)].join(" · ")+". Повторите обновление.";
+      showNotice(message);
+      if(panel.open && byId("panel-title").textContent==="Статистика продаж") errorAt("panel-error",message);
+      return false;
+    }
+    return true;
+  }
+
   async function refresh() {
     if (fetching) return;
     if (visiblePage === "orders" && !guest && orderFilter === "confirmation" && data.account) return loadConfirmations(false,true);
@@ -2066,44 +2703,17 @@
     refreshButton.setAttribute("aria-busy", "true");
     showNotice("");
     try {
-      if (!data.account) {
-        data = await api("snapshot?fast=1");
-        render();
-        loadList();
-      } else if (!guest && ["chats","plugins"].includes(visiblePage)) {
-        await loadList();
-        return;
-      }
+      const initial=!data.account;
+      if (initial || visiblePage==="bot" || guest) await readIdentity();
       if (!data.account) return;
-      const version = settingsVersion;
-      const accountKey = data.account.key;
-      const results = await Promise.allSettled(["orders","lots"].filter(can).map(async part => {
-        const snapshot = await api("snapshot?part=" + part);
-        if (snapshot.account?.key !== accountKey || data.account?.key !== accountKey) {
-          resetPrivate();
-          data = { state:"unavailable", settings:{}, orders:null, lots:null };
-          throw Error("Аккаунт изменился. Обновите кабинет.");
-        }
-        if (!Array.isArray(snapshot[part])) throw Error(part === "orders" ? "Продажи недоступны" : "Лоты недоступны");
-        data.account = snapshot.account;
-        if (version === settingsVersion) data.settings = snapshot.settings;
-        data[part] = snapshot[part];
-        if (part === "orders") {
-          data.next_cursor = snapshot.next_cursor;
-          data.has_more_orders = snapshot.has_more_orders;
-          data.orders_skipped = snapshot.orders_skipped;
-          if (panel.open && byId("panel-title").textContent === "Статистика продаж") showStats();
-        }
-        render();
-      }));
-      fetching = false;
-      render();
-      if (guest && visiblePage === "chats" && can("chats")) await loadList();
-      const errors = results.filter(r => r.status === "rejected").map(r => r.reason.message);
-      if (errors.length) showNotice([...new Set(errors)].join(" · ") + ". Повторите обновление.");
-      else byId("feedback").textContent = "Данные обновлены.";
-      if (panel.open && !data.orders && byId("panel-title").textContent === "Статистика продаж") showStats();
+      // Opening a conversation or plugin does not need a sales history or a
+      // catalog scrape. Fetch those only for screens that actually show them.
+      if (["chats","plugins"].includes(visiblePage)) await loadList();
+      else if (visiblePage==="access") await loadAccess(true);
+      else if (await loadMarketParts(marketParts(visiblePage),!initial)!==false)
+        byId("feedback").textContent = "Данные обновлены.";
     } catch (e) {
+      if(e.stale)return;
       if (data.state === "loading") {
         data = { state: "unavailable", account: null, orders: null, lots: null, settings: {} };
         render();
@@ -2122,15 +2732,28 @@
     const permitted = !guest || hash === "overview" || (["orders","lots","chats"].includes(hash) && can(hash));
     const page = Object.hasOwn(pageTitles, hash) && permitted ? hash : "overview";
     if (visiblePage === page) return;
+    if (visiblePage === "chats" && page !== "chats") {
+      inboxTarget = null;
+      byId("inbox-entry").hidden = true;
+    }
     listVersion++;
+    const previousPage = visiblePage;
     visiblePage = page;
+    photoViewer.close();
+    publicProfiles.close();
+    if (byId("detail").open) byId("detail").close();
     if (thread.open) thread.close();
     if (panel.open) panel.close();
     if (inviteSheet.open) inviteSheet.close();
     if (confirmationSheet.open) confirmationSheet.close();
     if (teamEditor.open) teamEditor.close();
+    ledger.close();
     if (page === "orders") void loadTeamOrders(true);
-    loadList();
+    paintPage(page);
+    if (!installingSnapshot) {
+      loadList();
+      void loadMarketParts(marketParts(page));
+    }
     if (page === "access") void loadAccess(true);
     else if (!accessRename?.busy) accessRename = null;
     for (const id of Object.keys(pageTitles)) byId(id).hidden = id !== page;
@@ -2140,7 +2763,50 @@
     }
     byId("crumb").textContent = pageTitles[page];
     document.title = "FunPay · " + pageTitles[page];
+    telegramNavigation?.page(previousPage,page);
     scrollTo(0, 0);
+  }
+
+  function setupTelegramBack() {
+    // https://core.telegram.org/bots/webapps#backbutton
+    if (demo || !telegram?.initData || !telegram?.isVersionAtLeast?.("6.1")) return null;
+    const back=telegram.BackButton;
+    if (!back || typeof back.onClick!=="function" || typeof back.show!=="function" || typeof back.hide!=="function") return null;
+    const stack=[], trail=[];
+    let returning="";
+    function sync() {
+      if (stack.some(d=>d.open) || (visiblePage && visiblePage!=="overview")) back.show();
+      else back.hide();
+    }
+    new MutationObserver(records=>{
+      for (const {target} of records) if (target.tagName==="DIALOG") {
+        const old=stack.indexOf(target);
+        if (old!==-1) stack.splice(old,1);
+        if (target.open) stack.push(target);
+      }
+      sync();
+    }).observe(document.body,{subtree:true,attributes:true,attributeFilter:["open"]});
+    back.onClick(()=>{
+      const top=[...stack].reverse().find(d=>d.open) || document.querySelector("dialog[open]");
+      if (top) {top.close();return;}
+      if (visiblePage==="overview") { sync(); return; }
+      let next;
+      while (trail.length && !next) {
+        const prior=trail.pop();
+        if (prior!==visiblePage && (!guest || prior==="overview" || (["orders","lots","chats"].includes(prior)&&can(prior)))) next=prior;
+      }
+      returning=next || (visiblePage==="access" ? "bot":"overview");
+      location.replace("#"+returning);
+    });
+    return {page(from,to) {
+      if (returning===to) returning="";
+      else if (from && from!==to) {
+        trail.push(from);
+        if (trail.length>24) trail.shift();
+      }
+      if (to==="overview") trail.length=0;
+      sync();
+    }};
   }
 
   function bindFilter(id, onChange) {
@@ -2162,6 +2828,8 @@
     if (value === "confirmation") void loadConfirmations(false,true);
   });
   bindFilter("lot-filters", (value) => { lotFilter = value; drawLots(); });
+  byId("lot-category").onchange=byId("lot-sort").onchange=drawLots;
+  byId("lot-reset").onclick=()=>{resetLotFilters();drawLots();byId("lot-search").focus();};
   byId("refresh").addEventListener("click", refresh);
   byId("return-to-bot").addEventListener("click", () => telegram?.close());
   if (telegram?.initData && !demo) {
@@ -2171,6 +2839,13 @@
     telegram.setBackgroundColor("#0b1019");
   }
   setup();
+  telegramNavigation=setupTelegramBack();
+  if (inboxTarget) {
+    const clean = new URL(location.href);
+    for (const name of ["inbox_chat","inbox_account","inbox_shop"]) clean.searchParams.delete(name);
+    clean.hash = "chats";
+    history.replaceState(history.state, "", clean);
+  }
   navigate();
   render();
   refresh();

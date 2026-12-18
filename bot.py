@@ -27,7 +27,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 
-from FunPayAPI.common import chat_times
+from FunPayAPI.common import chat_times, chat_targets
 import funpay_chat_notifications as chat_outbox
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -41,6 +41,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 from cryptography.fernet import Fernet, InvalidToken
 from telethon.errors import (
@@ -184,7 +185,7 @@ READY_PLUGINS = (
         TELEGRAM_CHANNEL_BOOST_PLUGIN_UUID,
         "TelegramChannelBoost.py",
         "Telegram Channel Boost",
-        "1.2.0",
+        "1.2.1",
         "Склад Telegram-каналов для нескольких лотов и аккаунтов",
         "Распределяет подготовку между несколькими Telethon-аккаунтами и поддерживает отдельный "
         "резерв публичных каналов для каждого привязанного лота. "
@@ -865,6 +866,8 @@ class Database:
         await self.execute(team_orders_schema)
         from miniapp_quick_replies import DB_SCHEMA as quick_reply_schema
         await self.execute(quick_reply_schema)
+        from miniapp_plugin_pins import DB_SCHEMA as plugin_pin_schema
+        await self.execute(plugin_pin_schema)
         await self.execute(chat_outbox.DB_SCHEMA)
         await self.execute(chat_times.DB_SCHEMA)
         await self.migrate_legacy_marketplace_accounts()
@@ -3166,6 +3169,8 @@ class RuntimeManager:
         self.db = db
         self.secrets = secrets
         self.runtimes: dict[int, AccountRuntime] = {}
+        # Set only after the configured HTTPS Mini App listener is running.
+        self.dashboard_url: str | None = None
         self.playerok_runtimes: dict[int, PlayerokRuntime] = {}
         self.funpay_account_runtimes: dict[int, AccountRuntime] = {}
         self.playerok_account_runtimes: dict[int, PlayerokRuntime] = {}
@@ -4246,7 +4251,8 @@ class RuntimeManager:
                     [("📦 Заказ", f"order_view:{order_id}"), ("✍️ Ответить", f"review_manual:{order_id}")]
                 )
             if str(message.chat_id).isdigit() and active:
-                buttons.append([("💬 Открыть чат", f"chat_full:{message.chat_id}:0")])
+                if ref := chat_targets.target(runtime, message.chat_id):
+                    buttons.append([("💬 Открыть чат", f"chat_full:{ref}:0")])
             if not active:
                 buttons.append([(
                     "🔄 Переключиться на аккаунт",
@@ -4440,16 +4446,23 @@ class RuntimeManager:
                 account_runtime=runtime,
             )
 
-    def _chat_notification_buttons(self, runtime: AccountRuntime, chat_id: str) -> InlineKeyboardMarkup:
+    def _chat_notification_buttons(self, runtime: AccountRuntime, chat_id: str, *, app_link: bool = True) -> InlineKeyboardMarkup:
         if self.get(runtime.telegram_id) is not runtime:
             return keyboard([[("🔄 Переключиться на аккаунт", f"account_select:funpay:{runtime.account_key}")]])
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{chat_id}"),
-                InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{chat_id}:0"),
-            ],
-            [InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/chat/?node={chat_id}")],
-        ])
+        ref = chat_targets.target(runtime, chat_id)
+        rows = [[InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/chat/?node={chat_id}")]]
+        if ref:
+            rows.insert(0, [
+                InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{ref}"),
+                InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{ref}:0"),
+            ])
+        if app_link and self.dashboard_url and ref:
+            # A hint, not an access token. The cabinet independently authenticates
+            # the owner, checks the active account and matches the current inbox.
+            rows.insert(0, [InlineKeyboardButton(text="💬 Открыть в кабинете", web_app=WebAppInfo(
+                url=f"{self.dashboard_url}?inbox_account={runtime.account_key}&inbox_shop={runtime.account.id}&inbox_chat={chat_id}",
+            ))])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def _deliver_chat_notification(self, runtime: AccountRuntime) -> bool:
         item = await self.db.fetchrow(chat_outbox.CLAIM, runtime.account_key, runtime.telegram_id)
@@ -4460,9 +4473,18 @@ class RuntimeManager:
         try:
             kwargs = {"reply_markup": self._chat_notification_buttons(runtime, item["chat_node"])} \
                 if destination == runtime.telegram_id else {}
-            await asyncio.wait_for(
-                self.bot.send_message(destination, self.secrets.decrypt(item["body"]), **kwargs), timeout=20
-            )
+            text = self.secrets.decrypt(item["body"])
+            try:
+                await asyncio.wait_for(self.bot.send_message(destination, text, **kwargs), timeout=20)
+            except TelegramBadRequest as exc:
+                # Unsupported WebApp buttons must not swallow a buyer notification.
+                # Retry only on an explicit rejected keyboard, never an ambiguous send.
+                markup = kwargs.get("reply_markup")
+                has_app_link = markup and any(b.web_app for row in markup.inline_keyboard for b in row)
+                if not has_app_link or "button" not in str(exc).lower():
+                    raise
+                fallback = self._chat_notification_buttons(runtime, item["chat_node"], app_link=False)
+                await asyncio.wait_for(self.bot.send_message(destination, text, reply_markup=fallback), timeout=20)
         except TelegramRetryAfter as exc:
             retry = min(max(int(exc.retry_after), 1) + 1, 24 * 3600)
         except (TelegramNetworkError, TelegramServerError, TimeoutError):
@@ -4621,12 +4643,12 @@ class RuntimeManager:
                 InlineKeyboardButton(text="📦 Подробности", callback_data=f"order_view:{order.id}"),
                 InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/orders/{order.id}/"),
             ]] if active else []
-            if str(order.chat_id).isdigit() and active:
+            if active and (ref := chat_targets.target(runtime, order.chat_id)):
                 buttons.append([
                     InlineKeyboardButton(
                         text="↩️ Ответить", callback_data=f"order_reply:{order.id}"
                     ),
-                    InlineKeyboardButton(text="💬 Чат", callback_data=f"chat_full:{order.chat_id}:0"),
+                    InlineKeyboardButton(text="💬 Чат", callback_data=f"chat_full:{ref}:0"),
                 ])
             if active:
                 buttons.append([InlineKeyboardButton(text="💸 Вернуть деньги", callback_data=f"refund_ask:{order.id}")])
@@ -4886,13 +4908,16 @@ def main_keyboard(
     ])
 
 
-def conversation_actions_keyboard(chat_id: int | str) -> InlineKeyboardMarkup:
+def conversation_actions_keyboard(runtime, chat_id: int | str) -> InlineKeyboardMarkup:
+    ref = chat_targets.target(runtime, chat_id)
+    if not ref:
+        return keyboard([[("💬 Последние чаты", "chats")]])
     return keyboard([
         [
-            ("✍️ Написать ещё", f"reply:{chat_id}"),
-            ("💬 Перейти к диалогу", f"chat_full:{chat_id}:0"),
+            ("✍️ Написать ещё", f"reply:{ref}"),
+            ("💬 Перейти к диалогу", f"chat_full:{ref}:0"),
         ],
-        [("📷 Отправить фото", f"image_chat:{chat_id}")],
+        [("📷 Отправить фото", f"image_chat:{ref}")],
     ])
 
 
@@ -5057,6 +5082,23 @@ def build_router(db: Database, manager: RuntimeManager, secrets: SecretBox) -> R
             return None
         await target.answer("Playerok неактивен. Откройте настройки аккаунта и переподключитесь.")
         return None
+
+    async def reopen_chat(target):
+        await target.answer(
+            "Кнопка устарела или активный аккаунт изменился. "
+            "Ничего не отправлено. Откройте диалог заново в нужном аккаунте.",
+            reply_markup=keyboard([[("💬 Последние чаты", "chats")]]),
+        )
+
+    async def current_chat_draft(target, state, runtime, data):
+        uid = target.from_user.id
+        panel = target.bot
+        current = panel.delegated_runtime if getattr(panel, "delegated_uid", None) == uid else manager.get(uid)
+        if current is runtime and data.get("chat_scope") and data["chat_scope"] == chat_targets.scope(runtime):
+            return True
+        await state.clear()
+        await reopen_chat(target)
+        return False
 
     async def begin_connect(target: Message, state: FSMContext) -> None:
         await state.clear()
@@ -11328,6 +11370,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
         previous_index = (index - 1) % len(chats_list)
         next_index = (index + 1) % len(chats_list)
         unread = "🟠 есть непрочитанные" if chat.unread else "⚪ прочитан"
+        ref = chat_targets.target(runtime, chat.id)
         text = (
             f"💬 <b>{html.escape(chat.name or '—')}</b>\n"
             f"Чат: <code>{chat.id}</code> · {unread}\n"
@@ -11340,11 +11383,9 @@ BIND_TO_NEW_MESSAGE = [on_message]
                 InlineKeyboardButton(text=f"{index + 1}/{len(chats_list)}", callback_data="noop"),
                 InlineKeyboardButton(text="➡️", callback_data=f"chat_view:{next_index}"),
             ],
-            [InlineKeyboardButton(text="📖 Весь красивый чат", callback_data=f"chat_full:{chat.id}:{index}")],
-            [
-                InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{chat.id}"),
-                InlineKeyboardButton(text="📷 Фото", callback_data=f"image_chat:{chat.id}"),
-            ],
+            *([[InlineKeyboardButton(text="📖 История диалога", callback_data=f"chat_full:{ref}:{index}")],
+               [InlineKeyboardButton(text="↩️ Ответить", callback_data=f"reply:{ref}"),
+                InlineKeyboardButton(text="📷 Фото", callback_data=f"image_chat:{ref}")]] if ref else []),
             [
                 InlineKeyboardButton(text="🌐 FunPay", url=f"https://funpay.com/chat/?node={chat.id}"),
                 InlineKeyboardButton(text="⬅️ Меню", callback_data="menu"),
@@ -11368,17 +11409,22 @@ BIND_TO_NEW_MESSAGE = [on_message]
     @router.callback_query(F.data.startswith("chat_full:"))
     async def chat_full(callback: CallbackQuery) -> None:
         await callback.answer("Загружаю историю…")
-        _, raw_chat_id, raw_index = callback.data.split(":", 2)
+        parts = callback.data.split(":")
         runtime = await require_runtime(callback.message, callback.from_user.id)
         if not runtime:
             return
+        if (len(parts) != 3 or not re.fullmatch(r"[0-9]{1,9}", parts[2])
+                or not (chat_id := chat_targets.resolve(runtime, parts[1]))):
+            await reopen_chat(callback.message)
+            return
+        _, ref, raw_index = parts
         try:
             chat, truncated = await asyncio.to_thread(
-                load_full_chat, runtime.account, int(raw_chat_id)
+                load_full_chat, runtime.account, chat_id
             )
             chunks = format_chat_history(chat, runtime.account.id)
         except Exception:
-            logger.exception("Не удалось получить полную историю чата %s", raw_chat_id)
+            logger.exception("Не удалось получить полную историю чата %s", chat_id)
             await callback.message.answer("❌ FunPay не отдал историю этого чата.")
             return
         if truncated:
@@ -11389,7 +11435,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
             markup = None
             if index == len(chunks) - 1:
                 markup = keyboard([
-                    [("↩️ Ответить", f"reply:{raw_chat_id}"), ("📷 Фото", f"image_chat:{raw_chat_id}")],
+                    [("↩️ Ответить", f"reply:{ref}"), ("📷 Фото", f"image_chat:{ref}")],
                     [("↩️ К карточке чата", f"chat_view:{raw_index}")],
                 ])
             await callback.message.answer(chunk, reply_markup=markup, disable_web_page_preview=True)
@@ -11397,12 +11443,16 @@ BIND_TO_NEW_MESSAGE = [on_message]
     @router.callback_query(F.data.startswith("reply:"))
     async def reply_from_notification(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
-        chat_id = callback.data.split(":", 1)[1]
-        if not chat_id.isdigit() or not await require_runtime(callback.message, callback.from_user.id):
+        runtime = await require_runtime(callback.message, callback.from_user.id)
+        if not runtime:
+            return
+        chat_id = chat_targets.resolve(runtime, callback.data.split(":", 1)[1])
+        if not chat_id:
+            await reopen_chat(callback.message)
             return
         await state.clear()
         await state.set_state(SendMessageState.text)
-        await state.update_data(chat_id=int(chat_id))
+        await state.update_data(chat_id=chat_id, chat_scope=chat_targets.scope(runtime))
         await callback.message.answer(
             "Введите ответ покупателю. Можно использовать переменные из раздела автоответчика или /cancel."
         )
@@ -11410,9 +11460,11 @@ BIND_TO_NEW_MESSAGE = [on_message]
     @router.callback_query(F.data == "send_message")
     async def send_message_begin(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
-        if not await require_runtime(callback.message, callback.from_user.id):
+        runtime = await require_runtime(callback.message, callback.from_user.id)
+        if not runtime:
             return
         await state.clear()
+        await state.update_data(chat_scope=chat_targets.scope(runtime))
         await state.set_state(SendMessageState.chat_id)
         await callback.message.answer("Введите числовой ID чата из раздела «Последние чаты» или /cancel.")
 
@@ -11437,6 +11489,8 @@ BIND_TO_NEW_MESSAGE = [on_message]
             await state.clear()
             return
         data = await state.get_data()
+        if not await current_chat_draft(message, state, runtime, data):
+            return
         chat = runtime.account.get_chat_by_id(data["chat_id"])
         order = None
         if data.get("order_id"):
@@ -11455,6 +11509,8 @@ BIND_TO_NEW_MESSAGE = [on_message]
             chat_name=chat.name if chat else None,
             order=order,
         )
+        if not await current_chat_draft(message, state, runtime, data):
+            return
         try:
             await asyncio.to_thread(
                 runtime.account.send_message,
@@ -11470,7 +11526,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
         await state.clear()
         await message.answer(
             "✅ Сообщение отправлено. Можно продолжить переписку или открыть весь диалог.",
-            reply_markup=conversation_actions_keyboard(chat_id),
+            reply_markup=conversation_actions_keyboard(runtime, chat_id),
         )
 
     async def ask_for_image(target: Message, state: FSMContext, state_value: State, destination: str) -> None:
@@ -11510,6 +11566,11 @@ BIND_TO_NEW_MESSAGE = [on_message]
     @router.callback_query(F.data == "image_chat_begin")
     async def image_chat_begin(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
+        runtime = await require_runtime(callback.message, callback.from_user.id)
+        if not runtime:
+            return
+        await state.clear()
+        await state.update_data(chat_scope=chat_targets.scope(runtime))
         await state.set_state(UploadImageState.chat_id)
         await callback.message.answer("Введите числовой ID чата, куда отправить изображение.")
 
@@ -11524,10 +11585,15 @@ BIND_TO_NEW_MESSAGE = [on_message]
     @router.callback_query(F.data.startswith("image_chat:"))
     async def image_chat_direct(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
-        chat_id = callback.data.split(":", 1)[1]
-        if not chat_id.isdigit():
+        runtime = await require_runtime(callback.message, callback.from_user.id)
+        if not runtime:
             return
-        await state.update_data(chat_id=int(chat_id))
+        chat_id = chat_targets.resolve(runtime, callback.data.split(":", 1)[1])
+        if not chat_id:
+            await reopen_chat(callback.message)
+            return
+        await state.clear()
+        await state.update_data(chat_id=chat_id, chat_scope=chat_targets.scope(runtime))
         await ask_for_image(callback.message, state, UploadImageState.chat_file, "чата")
 
     @router.message(UploadImageState.chat_file)
@@ -11536,10 +11602,14 @@ BIND_TO_NEW_MESSAGE = [on_message]
         if not runtime:
             await state.clear()
             return
+        data = await state.get_data()
+        if not await current_chat_draft(message, state, runtime, data):
+            return
         image_data = await download_telegram_image(message)
         if image_data is None:
             return
-        data = await state.get_data()
+        if not await current_chat_draft(message, state, runtime, data):
+            return
         try:
             await asyncio.to_thread(runtime.account.send_image, data["chat_id"], image_data)
         except Exception as exc:
@@ -11550,7 +11620,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
         await state.clear()
         await message.answer(
             "✅ Изображение отправлено в чат FunPay.",
-            reply_markup=conversation_actions_keyboard(chat_id),
+            reply_markup=conversation_actions_keyboard(runtime, chat_id),
         )
 
     @router.callback_query(F.data == "image_lot_begin")
@@ -11614,12 +11684,12 @@ BIND_TO_NEW_MESSAGE = [on_message]
             return
 
         buttons: list[list[InlineKeyboardButton]] = []
-        if str(order.chat_id).isdigit():
+        if ref := chat_targets.target(runtime, order.chat_id):
             buttons.append([
                 InlineKeyboardButton(
                     text="↩️ Ответить", callback_data=f"order_reply:{order.id}"
                 ),
-                InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{order.chat_id}:0"),
+                InlineKeyboardButton(text="💬 Весь чат", callback_data=f"chat_full:{ref}:0"),
             ])
         if order.seller_id == runtime.account.id and order.status is types.OrderStatuses.PAID:
             buttons.append([
@@ -11737,7 +11807,7 @@ BIND_TO_NEW_MESSAGE = [on_message]
             return
         await state.clear()
         await state.set_state(SendMessageState.text)
-        await state.update_data(chat_id=int(order.chat_id), order_id=order.id)
+        await state.update_data(chat_id=int(order.chat_id), order_id=order.id, chat_scope=chat_targets.scope(runtime))
         await callback.message.answer(
             "Введите ответ покупателю. Переменные заказа и чата будут подставлены автоматически."
         )
