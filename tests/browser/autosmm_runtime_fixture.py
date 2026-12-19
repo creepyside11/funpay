@@ -4,6 +4,7 @@ The transport knows only the synthetic shop below. It cannot reach a real
 FunPay account, Telegram, an AI endpoint or an SMM provider.
 """
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -121,10 +122,14 @@ async def main():
         raise AssertionError("all non-fixture network access is blocked")
 
     def request(method,url,*args,**kwargs):
-        if method=="get" and url=="https://funpay.com/orders/trade":
+        if method=="get" and url in {"https://funpay.com/orders/trade","https://funpay.com/orders/trade?state=paid"}:
             body="<html><body data-app-data='{\"locale\":\"ru\"}'><div class='user-link-name'>fixture_shop</div><h1>Мои продажи</h1>"
             body+="".join(sale_row(uid,datetime.fromisoformat(item["created_at"]),"★ Просмотры…")
                           for uid,item in records.items())
+            if url.endswith("?state=paid"):
+                # The tolerant sale parser must skip a malformed neighbor,
+                # not discard the entire first page of paid transactions.
+                body += '<a class="tc-item info"><div class="tc-order">#BADROW</div></a>'
             return N(content=(body+"</body></html>").encode())
         if method=="post" and url=="https://funpay.com/api/orders/get":
             uids=json.loads(kwargs["payload"])["order_uids"]
@@ -220,7 +225,7 @@ async def main():
             assert installed.enabled
             module=installed.module
             module._smm_request=provider
-            assert module.VERSION=="1.5.0"
+            assert module.VERSION=="1.5.1"
             menu=await controls.menu(OWNER,runtime,{"tool":"plugin","uuid":bot.AUTO_SMM_PLUGIN_UUID})
             assert any("Массовое выставление" in item["label"]
                        for block in menu["blocks"] for row in block["rows"] for item in row)
@@ -311,6 +316,20 @@ async def main():
             await buyer_message(105,"#да BULKVW24")
             await wait_for(lambda:state(PUBLISHED,"submitted"),"new lot reaches simulated provider")
             assert provider_adds[-1]=={"action":"add","service":79,"link":"https://t.me/bulk-fresh","quantity":250}
+            # No Runner notification: a fresh actual trade row and a scalar
+            # "lot" in the API response identify the AutoSmm binding even
+            # with a missing summary. A later real NewOrderEvent must not
+            # duplicate the request. No provider order until buyer approves.
+            uid = "MISSEDV2"
+            records[uid] = detail(uid,65,datetime.now(timezone.utc)-timedelta(seconds=1),250,NEW_TITLE)
+            records[uid]["type_data"].pop("offer")
+            records[uid]["type_data"].update(lot="65", fields={})
+            await module._poll_linked_sales(OrderedDict())
+            late = await sale_update()
+            assert [e.order.id for e in late if isinstance(e,events.NewOrderEvent)] == [uid]
+            await module._poll_linked_sales(OrderedDict())
+            assert (await state(uid,"awaiting_link"))["prompt_state"]=="sent"
+            assert sum(f"Заказ #{uid} принят" in m for m in sent)==1
             assert len(provider_adds)==2 and len(published)==1 and OLD not in looked_up and not network
             assert await db.fetchrow("SELECT * FROM autosmm_jobs WHERE order_id=$1",OLD)==archived
         finally:

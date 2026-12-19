@@ -24,7 +24,7 @@ from ready_plugins import auto_smm_order as identities
 
 
 NAME = "AutoSmm"
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 DESCRIPTION = "Массовая публикация с ИИ и автоматические SMM-заказы"
 CREDITS = "FunPay aiogram bot"
 SETTINGS_PAGE = True
@@ -48,6 +48,8 @@ _submitting_job_ids: set[int] = set()
 _refilling_job_ids: set[int] = set()
 _opening_orders: dict[str, int | None] = {}
 _prompt_worker: Future[Any] | None = None
+_sales_worker: Future[Any] | None = None
+_open_cutover_at = None
 _early_links = OrderedDict()  # bounded, recent buyer URLs; never persisted
 _cutover_at = None
 _schema_for = None
@@ -258,6 +260,17 @@ async def _cutover():
         if row:
             _cutover_at = identities.trusted_time(row["starts_at"])
     return _cutover_at
+
+
+async def _open_cutover():
+    # Bound new claims to this fix, not merely the older release. Keep
+    # already-claimed jobs on their original boundary for replies/retries.
+    global _open_cutover_at
+    if _open_cutover_at is None:
+        row = await _db().fetchrow(identities.OPEN_START_SQL)
+        if row:
+            _open_cutover_at = identities.trusted_time(row["starts_at"])
+    return _open_cutover_at
 
 
 async def _settings() -> Any:
@@ -846,7 +859,7 @@ async def _insert_job(order: dict[str, Any], rule: Any, total: int, failure: str
                 CASE WHEN $14::TEXT IS NULL THEN 'awaiting_link' ELSE 'failed' END, $14,
                 CASE WHEN $14::TEXT IS NULL THEN 'pending' ELSE 'rejected' END,
                 CASE WHEN $14::TEXT IS NULL THEN NOW() END, $15
-         WHERE $15::TIMESTAMPTZ > ({identities.START_SQL})
+         WHERE $15::TIMESTAMPTZ > ({identities.OPEN_START_SQL})
         ON CONFLICT (telegram_id, order_id) DO NOTHING
         RETURNING *
         """,
@@ -1258,13 +1271,16 @@ async def _monitor_job(job_id: int) -> None:
         _running_job_ids.discard(job_id)
 
 
-async def _process_new_order(order: dict[str, Any]) -> None:
+async def _process_new_order(order: dict[str, Any]) -> bool | None:
+    """True asks discovery to repeat a read only; never retry a claimed job."""
     order_id = order["id"]
-    if order_id in _opening_orders or not identities.ORDER.fullmatch(order_id):
+    if not identities.ORDER.fullmatch(order_id):
         return
+    if order_id in _opening_orders:
+        return True
     _opening_orders[order_id] = order.get("buyer_id")
     try:
-        await _open_order(order)
+        return await _open_order(order)
     finally:
         _opening_orders.pop(order_id,None)
 
@@ -1294,6 +1310,13 @@ async def _order_details(order_id, attempt_delays=(0, 1, 3, 7), *, fresh_event=N
     return last_details
 
 
+def _card_summaries(full):
+    localized = [getattr(full,"short_description",None)]
+    if callable(getattr(full,"get_field_value",None)):
+        localized.extend(full.get_field_value("summary",locale) for locale in ("ru","en","uk"))
+    return {x for x in localized if isinstance(x,str) and x.strip()}
+
+
 def _matched_order_rule(order, full, rules):
     direct, ambiguous = identities.offer_identity(full)
     glimpsed = order.get("lot_id")
@@ -1304,12 +1327,17 @@ def _matched_order_rule(order, full, rules):
         return exact[0] if len(exact) == 1 and exact[0]["enabled"] else None
     category = identities.positive_int(getattr(getattr(full,"subcategory",None),"id",None))
     rules = [r for r in rules if not (category and r.get("node_id") and r["node_id"] != category)]
-    localized = [getattr(full,"short_description",None)]
-    if callable(getattr(full,"get_field_value",None)):
-        localized.extend(full.get_field_value("summary",locale) for locale in ("ru","en","uk"))
-    summaries = {x for x in localized if isinstance(x,str) and x.strip()}
+    summaries = _card_summaries(full)
     if not summaries:
-        return None
+        # A paid card sometimes has no summary. Allow only the complete
+        # title from the sale row (or its documented quantity suffix),
+        # not a substring. The caller also checks the seller's offer editor.
+        sale_title = order.get("description")
+        if not isinstance(sale_title, str) or not sale_title.strip():
+            return None
+        stripped = re.sub(r",\s*[0-9]{1,3}(?:[ \u00a0\u202f]?[0-9]{3})*\s+(?:шт|pcs)\.\s*$",
+                          "", sale_title, flags=re.IGNORECASE)
+        summaries = {sale_title, stripped}
     markers = {m[0] for t in summaries if (m := identities.MARK.search(identities.normalized(t)))}
     if markers:
         exact = [r for r in rules if r.get("marker") in markers]
@@ -1320,10 +1348,18 @@ def _matched_order_rule(order, full, rules):
 
 
 async def _open_order(order):
-    gate = await _cutover()
+    gate = await _open_cutover()
     seller = identities.positive_int(_cardinal.account.id)
-    if (not seller or order.get("seller_hint", seller) != seller
-            or not identities.cutoff_proof(order,None,gate)):
+    if not gate or not seller or order.get("seller_hint", seller) != seller:
+        return
+    if order.get("event_at") and not identities.cutoff_proof(order,None,gate):
+        # A minute-only row can straddle the activation boundary. In that
+        # single case the full paid card may prove a precise later time.
+        floor = identities.trusted_time(order.get("trade_created_floor"))
+        if not (floor and floor == order["event_at"] and floor <= gate < floor + timedelta(minutes=1)
+                and not order.get("event_created_at")):
+            return
+    if not order.get("event_at") and not order.get("allow_detail_clock"):
         return
     rules = [r for r in await _rules() if r.get("seller_id") in (None,seller)]
     if not order.get("buyer_id"):
@@ -1342,14 +1378,25 @@ async def _open_order(order):
     if hinted and not hinted["enabled"]:
         return
     probable = hinted or _match_rule(order.get("description", ""), rules)
-    full = await _order_details(order["id"],fresh_event={**order,"seller_id":seller})
+    poll_attempt = order.get("poll_attempt", 0)
+    # Live hooks retry the card promptly; polling retries on separate ticks.
+    delays = (0,) if poll_attempt else (0, 1, 3, 7)
+    full = await _order_details(order["id"], delays, fresh_event={**order,"seller_id":seller})
     if not full:
-        if probable:
-            await _owner_notice(f"⚠️ AutoSmm не смог проверить покупку <code>#{order['id']}</code> на FunPay. Обработайте заказ вручную.")
-        return
+        if probable and poll_attempt in (0,3):
+            await _owner_notice(f"⚠️ AutoSmm не смог проверить покупку <code>#{order['id']}</code> на FunPay. Автоматический запрос ссылки не подтверждён, проверьте чат.")
+        return True
     chat_id = identities.verified_paid(full, order, seller)
     proven_at = identities.cutoff_proof(order, full, gate)
     if not chat_id or not proven_at:
+        if (proven_at and identities.status(full) == "UNPAID"
+                and str(getattr(full,"id",None)) == order["id"]
+                and identities.positive_int(getattr(full,"seller_id",None)) == seller
+                and identities.positive_int(getattr(full,"buyer_id",None)) == order["buyer_id"]):
+            return True  # trade list got ahead of the card; do not send yet
+        if probable:
+            logger.info("AutoSmm: заказ %s пропущен: %s", order["id"],
+                        "не подтверждены оплата, участники или чат" if not chat_id else "не подтверждено время покупки")
         return
     if (observed := identities.chat_node(order.get("chat_id"))) and observed != chat_id:
         pair = "users-{}-{}".format(*sorted((seller,order["buyer_id"])))
@@ -1373,9 +1420,10 @@ async def _open_order(order):
             await _owner_notice(f"⚠️ AutoSmm не смог однозначно определить лот для <code>#{order['id']}</code>. Заказ не передан панели.")
         return
     if not external_lot_id:
-        if not await _owned_binding(rule, full):
-            await _owner_notice(f"⚠️ AutoSmm: не подтверждён лот активного магазина для <code>#{order['id']}</code>.")
-            return
+        if not await _owned_binding(rule, full, check_inventory=not _card_summaries(full)):
+            if poll_attempt in (0,3):
+                await _owner_notice(f"⚠️ AutoSmm: не подтверждён лот активного магазина для <code>#{order['id']}</code>.")
+            return True  # ownership reads may be temporarily unavailable
     raw_amount = getattr(full, "amount", None)
     units = identities.positive_int(raw_amount if raw_amount is not None else order.get("amount"))
     if not units:
@@ -1396,6 +1444,8 @@ async def _open_order(order):
           or (rule.get("max_units") is not None and total > rule["max_units"])):
         error = "Количество вне лимита панели"
         buyer_message = "Заказ принят, но количество вне лимитов услуги. Продавец проверит заказ."
+    if poll_attempt and not _poll_allowed():
+        return
     job = await _insert_job(order, rule, total, error)
     if not job:
         return
@@ -1742,39 +1792,104 @@ def pre_init(cardinal: Any) -> None:
 
 
 def post_start(cardinal: Any) -> None:
-    global _cardinal, _prompt_worker
+    global _cardinal, _prompt_worker, _sales_worker
     _cardinal = cardinal
     _spawn(_resume_jobs())
     if _prompt_worker is None or _prompt_worker.done():
         _prompt_worker = _spawn(_prompt_loop())
+    if _sales_worker is None or _sales_worker.done():
+        _sales_worker = _spawn(_sales_loop())
+
+
+def _sale_payload(cardinal, order, *, allow_detail_clock=False):
+    if identities.status(order) != "PAID":
+        return None
+    happened = identities.sale_event_time(order)
+    if not happened and not allow_detail_clock:
+        return None
+    lot_id, ambiguous = identities.offer_identity(order)
+    return {
+        "id": str(order.id), "chat_id": identities.chat_node(getattr(order,"chat_id",None)),
+        "chat_name": str(getattr(order,"buyer_username",None) or "Покупатель"),
+        "buyer_id": identities.positive_int(getattr(order, "buyer_id", None)),
+        "description": str(getattr(order,"description",None) or ""),
+        "amount": getattr(order, "amount", None), "lot_id": lot_id, "lot_ambiguous": ambiguous,
+        "event_at": happened, "allow_detail_clock": allow_detail_clock,
+        "event_created_at": identities.trusted_time(getattr(order,"created_at",None)),
+        "trade_created_floor": identities.trusted_time(getattr(order,"date",None),naive_moscow=True),
+        "seller_hint": identities.positive_int(cardinal.account.id),
+    }
 
 
 def new_order(cardinal: Any, event: Any) -> None:
-    order = event.order
-    if identities.status(order) != "PAID":
+    # Live events can request a read of a detail card when the list
+    # shortcut lacks a clock. Never do this for an undated startup snapshot.
+    from FunPayAPI.updater.events import NewOrderEvent, OrderStatusChangedEvent
+    payload = _sale_payload(cardinal, event.order,
+                            allow_detail_clock=isinstance(event,(NewOrderEvent,OrderStatusChangedEvent)))
+    if payload:
+        _spawn(_process_new_order(payload))
+
+
+def _owns_runtime():
+    current = _cardinal.plugin_manager.runtimes.get(_telegram_id())
+    return current is not None and current.adapter is _cardinal
+
+
+def _poll_allowed():
+    return _owns_runtime() and _cardinal.plugin_manager.is_enabled(_telegram_id(), UUID)
+
+
+async def _poll_linked_sales(seen, *, now=None):
+    # First page only; no backlog replay. The authoritative card, binding,
+    # fresh payment guard and atomic DB claim are shared with the event path.
+    gate = await _open_cutover()
+    seller = identities.positive_int(_cardinal.account.id)
+    if not _poll_allowed() or not gate or not seller or not any(
+            r["enabled"] and r.get("seller_id") in (seller,None) for r in await _rules()):
         return
-    happened = identities.sale_event_time(order)
-    if not happened:
-        return
-    lot_id, ambiguous = identities.offer_identity(order)
-    _spawn(
-        _process_new_order(
-            {
-                "id": str(order.id),
-                "chat_id": str(order.chat_id),
-                "chat_name": str(order.buyer_username or "Покупатель"),
-                "buyer_id": identities.positive_int(getattr(order, "buyer_id", None)),
-                "description": str(order.description or ""),
-                "amount": getattr(order, "amount", None),
-                "lot_id": lot_id,
-                "lot_ambiguous": ambiguous,
-                "event_at": happened,
-                "event_created_at": identities.trusted_time(getattr(order,"created_at",None)),
-                "trade_created_floor": identities.trusted_time(getattr(order,"date",None),naive_moscow=True),
-                "seller_hint": identities.positive_int(cardinal.account.id),
-            }
-        )
-    )
+    now = now or datetime.now(timezone.utc)
+    lower = max(gate, now-timedelta(minutes=5))
+    for key in list(seen):
+        if seen[key][0] < now-timedelta(minutes=6):
+            del seen[key]
+    _, rows, _, _ = await asyncio.to_thread(_cardinal.account.get_sales, state="paid",
+                                              include_closed=False, include_refunded=False,
+                                              delivery_skipped=[])
+    for widget in rows[:20]:
+        if not _poll_allowed():
+            return
+        row = _sale_payload(_cardinal, widget)
+        if not row or not (lower < row["event_at"] <= now+timedelta(seconds=30)):
+            continue
+        key = (seller, row["id"])
+        # A concurrent Runner hook or temporarily missing detail card is
+        # not a successful claim. Retry up to three reads 45 seconds apart.
+        # All actual writes remain behind the unique DB job + prompt claim.
+        previous = seen.get(key)
+        if previous and (previous[2] is None or now < previous[2]):
+            continue
+        attempt = previous[1] + 1 if previous else 1
+        retry = await _process_new_order({**row, "poll_attempt":attempt})
+        seen[key] = (now, attempt, now+timedelta(seconds=45) if retry and attempt<3 else None)
+        if len(seen)>128:
+            seen.popitem(last=False)
+
+
+async def _sales_loop():
+    seen = OrderedDict()
+    delay = 45
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            if not _owns_runtime():
+                return
+            if _poll_allowed():
+                await _poll_linked_sales(seen)
+            delay = 45
+        except Exception as exc:
+            logger.warning("AutoSmm: проверка свежих оплат недоступна (%s)", type(exc).__name__)
+            delay = min(delay*2, 300)
 
 
 def new_message(cardinal: Any, event: Any) -> None:
@@ -2818,14 +2933,29 @@ async def _owned_offer_fields(lot_id, node_id=None):
     return fields
 
 
-async def _owned_binding(rule, full):
+async def _owned_binding(rule, full, *, check_inventory=False):
     node = rule.get("node_id") or getattr(getattr(full,"subcategory",None),"id",None)
     fields = await _owned_offer_fields(rule["lot_id"],node)
     if not fields:
         return False
     expected = {_title_key(t) for t in _titles(rule)} - {""}
     actual = {_title_key(fields.title_ru),_title_key(fields.title_en)} - {""}
-    return bool(actual & expected)
+    if not (actual & expected):
+        return False
+    if check_inventory:
+        # A summary-less card + identical title on a second, even *unbound*,
+        # offer is not an identity. Require a unique ID in the seller's list.
+        node = identities.positive_int(node or fields.fields.get("node_id"))
+        if not node:
+            return False
+        try:
+            lots = await asyncio.to_thread(_cardinal.account.get_my_subcategory_lots, node, locale="ru")
+        except Exception:
+            return False
+        matches = {str(lot.id) for lot in lots if _title_key(lot.description) in actual}
+        if matches != {str(rule["lot_id"])}:
+            return False
+    return True
 
 
 async def _recover_published_binding(seller,lot_id,full):

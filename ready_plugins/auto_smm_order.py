@@ -13,14 +13,16 @@ from FunPayAPI.common.order_evidence import offer_id, public_offer_url, trusted_
 ORDER = re.compile(r"[A-Za-z0-9_-]{4,40}\Z")
 MARK = re.compile(r"\[smm-[0-9a-f]{10}\]")
 RELEASE = "autosmm-fresh-orders-v1"
+OPEN_RELEASE = "autosmm-linked-sales-v2"
 RELEASE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS autosmm_fulfillment_release (
     release TEXT PRIMARY KEY, starts_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
-INSERT INTO autosmm_fulfillment_release(release) VALUES ('{RELEASE}')
+INSERT INTO autosmm_fulfillment_release(release) VALUES ('{RELEASE}'), ('{OPEN_RELEASE}')
 ON CONFLICT (release) DO NOTHING;
 """
 START_SQL = f"SELECT starts_at FROM autosmm_fulfillment_release WHERE release='{RELEASE}'"
+OPEN_START_SQL = f"SELECT starts_at FROM autosmm_fulfillment_release WHERE release='{OPEN_RELEASE}'"
 LIVE_SQL = f"cutover_paid_at > ({START_SQL})"
 
 
@@ -32,12 +34,15 @@ def chat_node(value):
 def offer_identity(order):
     if getattr(order, "lot_id_ambiguous", False) is True:
         return None, True
-    result = {v for name in ("lot_id", "offer_id") if (v := offer_id(getattr(order, name, None)))}
+    result = {v for name in ("lot_id", "offer_id", "lot", "offer") if (v := offer_id(getattr(order, name, None)))}
     markup = getattr(order, "html", "")
     if isinstance(markup, str) and markup:
         # The trusted sale widget can provide a structural offer reference.
         # Do not scan prose, buyer nicknames or order parameters for IDs.
         soup = BeautifulSoup(markup[:50_000], "lxml")
+        for node in soup.select("a.tc-item[data-offer]"):
+            if value := offer_id(node.get("data-offer")):
+                result.add(value)
         for node in soup.select("[data-offer-id], [data-lot-id], a[href]"):
             result.update(v for key in ("data-offer-id", "data-lot-id")
                           if (v := offer_id(node.get(key))))

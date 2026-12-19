@@ -53,7 +53,9 @@ def offer_values(*blocks):
         result.update(v for key in ("offer_id", "lot_id") if (v := offer_id(data.get(key))))
         for key in ("offer", "lot"):
             obj = data.get(key)
-            if isinstance(obj, dict):
+            if v := offer_id(obj):
+                result.add(v)
+            elif isinstance(obj, dict):
                 result.update(v for field in ("id", "offer_id", "lot_id")
                               if (v := offer_id(obj.get(field))))
                 if isinstance(obj.get("url"), str) and (v := public_offer_url(obj["url"])):

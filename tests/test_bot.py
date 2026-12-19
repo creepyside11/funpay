@@ -1595,8 +1595,8 @@ def test_official_plugin_seed_refreshes_already_installed_sources():
         for _query, args in refreshes
         if args[0] == AUTO_SMM_PLUGIN_UUID
     )
-    assert auto_smm[3] == "1.5.0"
-    assert 'VERSION = "1.5.0"' in auto_smm[5]
+    assert auto_smm[3] == "1.5.1"
+    assert 'VERSION = "1.5.1"' in auto_smm[5]
     ai_assistant = next(
         args
         for _query, args in refreshes

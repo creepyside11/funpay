@@ -1545,6 +1545,10 @@ class Account:
 
         exclude_ids = exclude_ids or []
         skipped = more_filters.pop("dashboard_skipped", None)
+        dashboard = skipped is not None
+        delivery_skipped = more_filters.pop("delivery_skipped", None)
+        if not dashboard:
+            skipped = delivery_skipped
         _subcategories = more_filters.pop("sudcategories", None)
         subcategories = subcategories or _subcategories
         filters = {"id": id, "buyer": buyer, "state": state, "game": game, "section": section, "server": server,
@@ -1653,7 +1657,7 @@ class Account:
                 chat_id = f"users-{id1}-{id2}"
                 order_obj = types.OrderShortcut(order_id, description, price, currency, buyer_username, buyer_id, chat_id,
                                                 order_status, order_date, subcategory_name, subcategory, str(div),
-                                                dont_search_amount=skipped is not None)
+                                                dont_search_amount=dashboard)
                 stamp = div.select_one(".tc-date-time")
                 clock = stamp.select_one("time[datetime], [data-timestamp]") if stamp else None
                 order_obj.paid_at = trusted_time(div.get("data-paid-at") or (

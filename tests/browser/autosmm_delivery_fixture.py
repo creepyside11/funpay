@@ -1,5 +1,6 @@
 """Full purchase → reply → panel lifecycle on local PostgreSQL, no real sends."""
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import json
 import socket
@@ -73,6 +74,8 @@ async def main():
                 get_lot_fields=lambda ident:own_fields[ident])
     cardinal = N(account=account, runtime=N(telegram_id=13), plugin_manager=N(db=db),
                  telegram=N(send_notification=lambda msg: owner.append(msg)))
+    cardinal.plugin_manager.runtimes = {13:N(adapter=cardinal)}
+    cardinal.plugin_manager.is_enabled = lambda owner,uid: owner==13 and uid==smm.UUID
     smm._cardinal = cardinal
     title = "◆ Очень длинный заголовок с пояснением и оформлением"
     marker = json.dumps({"ru":title,"en":"◆ Long Full Heading"})
@@ -148,6 +151,14 @@ async def main():
         assert not (lookups or submitted or messages or owner or monitors)
         await db.execute("UPDATE autosmm_settings SET api_token_enc='fixture-only' WHERE telegram_id=13")
 
+        # Distinguish the old working release from this fix. Repeated
+        # initialization must not recover manually serviced purchases.
+        await db.execute("UPDATE autosmm_fulfillment_release SET starts_at=starts_at-INTERVAL '1 day' WHERE release=$1",
+                         smm.identities.RELEASE)
+        old_paid = cutover-timedelta(minutes=2)
+        stock["BEFORE02"] = detail("BEFORE02",23,paid_at=old_paid)
+        await open_paid("BEFORE02",23,created_at=old_paid)
+        assert "BEFORE02" not in lookups and await job("BEFORE02") is None
         # The trade widget title contains neither the marker nor the full title.
         stock["ORDEROK1"] = detail("ORDEROK1",20,short_description="Translated and reformatted")
         await open_paid("ORDEROK1",20)
@@ -170,6 +181,87 @@ async def main():
         assert len(submitted)==1 and len(monitors)==1 and submitted[0]["quantity"]==40
         await open_paid("ORDEROK1",20)
         assert len(submitted)==1 and len(messages)==2
+
+        # No usable widget clock, but the live event has an authoritative
+        # full card with its own paid timestamp. Or neither source has time.
+        stamp = datetime.now(timezone.utc)
+        for uid, card_time, should_prompt in (("CARDTIME",stamp,True),
+                                              ("UNKNDATE",None,False),
+                                              ("OLDCARD9",old_paid,False)):
+            stock[uid] = detail(uid,24,paid_at=card_time)
+            await open_paid(uid,24,created_at=None)
+            got = await job(uid)
+            assert bool(got) == should_prompt
+            assert sum(uid in text for _,text in messages) == int(should_prompt)
+        smm.new_order(cardinal,events.InitialOrderEvent("fixture",widget("UNKNINIT",24,created_at=None)))
+        assert not opened and "UNKNINIT" not in lookups
+
+        # No ID or summary in the card. Only the exact sale-row title and
+        # a unique seller inventory match can identify this legacy binding.
+        inventory = account.get_my_subcategory_lots
+        account.get_my_subcategory_lots=lambda *_a,**_k:[N(id=55,description=title)]
+        stock["ROWSUM01"] = detail("ROWSUM01",24,lot=None,short_description=None,subcategory=N(id=18))
+        await open_paid("ROWSUM01",24,description=title+", 40 шт.")
+        assert (await job("ROWSUM01"))["prompt_state"]=="sent"
+        account.get_my_subcategory_lots=lambda *_a,**_k:[N(id=55,description=title),N(id=105,description=title)]
+        stock["ROWSUM02"] = detail("ROWSUM02",24,lot=None,short_description=None,subcategory=N(id=18))
+        await open_paid("ROWSUM02",24,description=title+", 40 шт.")
+        assert await job("ROWSUM02") is None
+        account.get_my_subcategory_lots=inventory
+
+        # Fresh event was never delivered by Runner. One bounded read of
+        # the paid sales page uses the same durable claim as the later hook.
+        for uid in ("MISSEDEV","POLLHELD"):
+            stock[uid]=detail(uid,25,paid_at=stamp if uid=="MISSEDEV" else old_paid)
+        def sales(**kw):
+            assert kw==dict(state="paid",include_closed=False,include_refunded=False,delivery_skipped=[])
+            return None,[widget("MISSEDEV",25),widget("POLLHELD",25,created_at=old_paid)],"ru",{}
+        account.get_sales=sales
+        seen=OrderedDict()
+        await smm._poll_linked_sales(seen)
+        await smm._poll_linked_sales(seen)
+        await open_paid("MISSEDEV",25)
+        assert (await job("MISSEDEV"))["prompt_state"]=="sent"
+        assert sum("MISSEDEV" in text for _,text in messages)==1 and len(submitted)==1
+        assert "POLLHELD" not in lookups and await job("POLLHELD") is None
+
+        # A simultaneous live hook holding the UID has not claimed it yet.
+        # Once the lock clears, the card may still be temporarily unavailable.
+        # Third discovery recovers; a duplicate hook cannot send twice.
+        busy, lost = "POLLBUSY","POLLFAIL"
+        stamp = datetime.now(timezone.utc)
+        cards = [widget(uid,25,created_at=stamp) for uid in (busy,lost)]
+        account.get_sales=lambda **_: (None,cards,"ru",{})
+        seen=OrderedDict()
+        smm._opening_orders[busy]=25
+        try:
+            await smm._poll_linked_sales(seen,now=stamp)
+        finally:
+            smm._opening_orders.pop(busy,None)
+        assert busy not in lookups and lookups.count(lost)==1
+        await smm._poll_linked_sales(seen,now=stamp+timedelta(seconds=5))
+        assert busy not in lookups and lookups.count(lost)==1
+        await smm._poll_linked_sales(seen,now=stamp+timedelta(seconds=45))
+        assert lookups.count(busy)==1 and lookups.count(lost)==2
+        stock[busy]=detail(busy,25,paid_at=stamp)
+        await smm._poll_linked_sales(seen,now=stamp+timedelta(seconds=90))
+        await smm._poll_linked_sales(seen,now=stamp+timedelta(seconds=135))
+        await open_paid(busy,25)
+        assert sum(busy in text for _,text in messages)==1 and (await job(busy))["prompt_state"]=="sent"
+        assert lookups.count(lost)==3 and await job(lost) is None and len(submitted)==1
+
+        # The old adapter must not claim a new job if the owner switches
+        # active shops while the read-only request for detail is in flight.
+        account.get_sales=lambda **_: (None,[widget("SWITCH01",25,created_at=stamp)],"ru",{})
+        def switch_during_read(uid,**kwargs):
+            cardinal.plugin_manager.runtimes[13]=N(adapter=object())
+            return detail(uid,25,paid_at=stamp)
+        with patch.object(account,"get_order",switch_during_read):
+            try:
+                await smm._poll_linked_sales(OrderedDict(),now=stamp)
+                assert await job("SWITCH01") is None
+            finally:
+                cardinal.plugin_manager.runtimes[13]=N(adapter=cardinal)
 
         # Bulk workflow with the normal prepared AI payload: FunPay accepts
         # the save and returns a nested exact ID before its inventory updates.

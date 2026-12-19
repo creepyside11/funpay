@@ -148,3 +148,13 @@ def test_real_api_parser_keeps_nested_offer_quantity_clock_and_localized_summary
     assert json.loads(account.method.call_args.kwargs["payload"])["order_uids"]==["VIEWS001"]
     payload["offer_id"]=99
     assert evidence.offer_identity(account.get_order("VIEWS001",include_review=False))==(None,True)
+
+
+def test_direct_lot_alias_and_trade_anchor_are_authoritative_not_free_text():
+    assert evidence.offer_identity(N(lot="55")) == ("55", False)
+    assert evidence.offer_identity(N(lot="55",offer_id=777)) == (None, True)
+    assert evidence.offer_identity(N(html='<a class="tc-item" data-offer="55"></a>')) == ("55", False)
+    assert evidence.offer_identity(N(html='<i data-offer="55"></i>')) == (None, False)
+    from FunPayAPI.common.order_evidence import offer_values
+    assert offer_values({"lot":"55"}) == {"55"}
+    assert offer_values({"offer":"55"},{"lot_id":777}) == {"55","777"}

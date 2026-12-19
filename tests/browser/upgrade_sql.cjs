@@ -41,8 +41,8 @@ test("full startup schema upgrades an existing shop twice without replacing its 
     const result=await db.query("SELECT a.label,p.plugin_uuid,r.order_id,(r.paid_at IS NOT NULL) AS paid FROM marketplace_accounts a "+
       "JOIN funpay_dashboard_plugin_pins p ON p.account_id=a.id JOIN funpay_dashboard_team_orders r ON r.account_id=a.id");
     assert.deepEqual(result.rows,[{label:"Fixture",plugin_uuid:"module",order_id:"TEST1",paid:true}]);
-    assert.equal(boundaries[0].length,1);
-    assert.equal(boundaries[0][0].release,"autosmm-fresh-orders-v1");
+    assert.equal(boundaries[0].length,2);
+    assert.deepEqual(boundaries[0].map(r=>r.release).sort(),["autosmm-fresh-orders-v1","autosmm-linked-sales-v2"]);
     assert.deepEqual(boundaries[1],boundaries[0],"restart must not move the deployment cutover");
   }finally{await db.close();}
 });
